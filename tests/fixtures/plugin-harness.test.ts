@@ -218,7 +218,7 @@ function ensureFreshDist(): void {
     }
   }
 
-  execFileSync("pnpm", ["exec", "vp", "pack"], { cwd: repoRoot, stdio: "ignore" });
+  execFileSync("pnpm", ["exec", "vp", "pack"], { cwd: repoRoot });
 }
 
 describe("createPluginHarness runner binding", () => {
