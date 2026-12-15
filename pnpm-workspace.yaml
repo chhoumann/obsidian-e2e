@@ -1,2 +1,5 @@
 minimumReleaseAge: 10080
 trustPolicy: no-downgrade
+# @types/node 22 requires this declarations-only release without provenance.
+trustPolicyExclude:
+  - undici-types@6.21.0

@@ -54,6 +54,7 @@
     "release": "npm stage publish --provenance",
     "release:check": "vp check && vp test && vp pack",
     "test": "vp test",
+    "test:packed": "bash tests/packed-consumer.sh",
     "typecheck": "tsc --noEmit",
     "version-packages": "changeset version",
     "prepublishOnly": "vp pack"
@@ -63,7 +64,7 @@
   },
   "devDependencies": {
     "@changesets/cli": "^3.0.3",
-    "@types/node": "^26.6.5",
+    "@types/node": "^22.20.7",
     "typescript": "^7.0.2",
     "vite": "npm:@voidzero-dev/vite-plus-core@8.4.0",
     "vite-plus": "1.9.0",
