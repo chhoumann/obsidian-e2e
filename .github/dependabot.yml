@@ -34,11 +34,14 @@ updates:
     open-pull-requests-limit: 10
     cooldown:
       default-days: 7
+    # Upgrade these together using the exact vite alias and vitest versions
+    # declared by vite-plus. Grouping alone can leave the alias behind.
+    ignore:
+      - dependency-name: vite-plus
+      - dependency-name: vite
+      - dependency-name: "@voidzero-dev/vite-plus-core"
+      - dependency-name: vitest
     groups:
-      # vite-plus, the `vite` alias to vite-plus-core and the pinned vitest
-      # must move together, along with the overrides in pnpm-workspace.yaml.
-      vite-plus:
-        patterns: ["vite-plus", "vite", "vitest"]
       dev-dependencies:
         dependency-type: development
         update-types: ["minor", "patch"]
