@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 
+import { errorHasCode } from "../core/errors";
 import {
   pathExists,
   type ShellExport,
@@ -71,7 +72,7 @@ export async function provisionVault(
   const pluginPath = path.join(obsidianPath, "plugins", config.pluginId);
 
   await fs.mkdir(pluginPath, { recursive: true });
-  await writeAppJson(path.join(obsidianPath, "app.json"));
+  await repairRunnerAppConfig(options.vaultPath);
   await writeJsonIfMissing(path.join(obsidianPath, "appearance.json"), {});
   await writeJsonIfMissing(path.join(obsidianPath, "core-plugins.json"), []);
   // community-plugins.json is written unconditionally: it keeps the plugin
@@ -175,29 +176,27 @@ export function provisionShellExports(
  * - `trashOption: "local"` - the default ("system") sends UI-driven deletes
  *   to the OS trash, leaking disposable test state outside the vault.
  */
-export const ENFORCED_APP_CONFIG = {
+const ENFORCED_APP_CONFIG = {
   settingsPopoutWindow: false,
   spellcheck: false,
   trashOption: "local",
 } as const;
 
 /**
- * Seed `app.json`, forcing {@link ENFORCED_APP_CONFIG} while preserving every
- * other existing key. Re-applied on every provision (not write-if-missing) so
- * vaults provisioned before these Obsidian defaults existed are corrected on
- * their next run.
+ * Restore the runner's settings in a test vault's `.obsidian/app.json` before
+ * relaunch. Preserve unrelated settings and leave enabled plugins untouched.
+ * Missing or malformed files are seeded with just the required settings.
  */
-async function writeAppJson(appJsonPath: string): Promise<void> {
+export async function repairRunnerAppConfig(vaultPath: string): Promise<void> {
+  const appJsonPath = path.join(vaultPath, ".obsidian", "app.json");
   let existing: Record<string, unknown> = {};
-  if (await pathExists(appJsonPath)) {
-    try {
-      const parsed: unknown = JSON.parse(await fs.readFile(appJsonPath, "utf8"));
-      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-        existing = parsed as Record<string, unknown>;
-      }
-    } catch {
-      // Unparseable app.json in a disposable E2E vault: reseed it.
+  try {
+    const parsed: unknown = JSON.parse(await fs.readFile(appJsonPath, "utf8"));
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+      existing = parsed as Record<string, unknown>;
     }
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && !errorHasCode(error, "ENOENT")) throw error;
   }
   await writeJson(appJsonPath, { ...existing, ...ENFORCED_APP_CONFIG });
 }

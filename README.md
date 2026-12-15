@@ -296,6 +296,12 @@ need to orchestrate instances directly - `loadRunnerConfig`,
 `ensureObsidianInstance`, `stopInstance`, `reapOrphanedInstances`,
 `runObsidianE2ECli`, and the supporting types.
 
+For a custom restart, call `await repairRunnerAppConfig(vaultPath)` from
+`obsidian-e2e/runner` after Obsidian quits and before relaunching it. This
+restores the runner settings in `.obsidian/app.json`, recreating missing or
+malformed content. It preserves unrelated settings and leaves
+`community-plugins.json` and its plugin order untouched.
+
 ## Screenshots And Recordings (`capture`)
 
 `obsidian-e2e capture` (and `obsidian-e2e/capture` programmatically) is a set of

@@ -24,7 +24,7 @@ export function parseNoteDocument(raw: string): NoteDocument {
   }
 
   return {
-    body: normalizeLineEndings(parsed.body),
+    body: parsed.body,
     frontmatter: (parsedFrontmatter ?? {}) as NoteFrontmatter,
     raw: normalizedRaw,
   };
@@ -37,10 +37,8 @@ export function stringifyNoteDocument(input: NoteInput): string {
     return normalizedBody;
   }
 
-  const frontmatterYaml = stringifyYaml(input.frontmatter).trimEnd();
-  const frontmatterSection = frontmatterYaml ? `---\n${frontmatterYaml}\n---\n` : "---\n---\n";
-
-  return `${frontmatterSection}${normalizedBody}`;
+  // YAML supplies the final newline. Trimming it can change a block scalar.
+  return `---\n${stringifyYaml(input.frontmatter)}---\n${normalizedBody}`;
 }
 
 export function createNoteDocument(input: NoteInput): NoteDocument {
@@ -82,18 +80,14 @@ function cloneFrontmatter<TFrontmatter extends NoteFrontmatter>(
 }
 
 function parseFrontmatterBlock(raw: string): ParsedFrontmatterBlock | null {
-  if (!raw.startsWith("---")) {
-    return null;
-  }
-
-  const openingMatch = raw.match(/^---(?:\n|$)/u);
+  const openingMatch = raw.match(/^---[ \t]*\n/u);
 
   if (!openingMatch) {
     return null;
   }
 
   const openLength = openingMatch[0].length;
-  const closingMatcher = /(?:^|\n)(?:---|\.\.\.)(?:\n|$)/gu;
+  const closingMatcher = /^(?:---|\.\.\.)[ \t]*(?:\n|$)/gmu;
   closingMatcher.lastIndex = openLength;
   const closingMatch = closingMatcher.exec(raw);
 
@@ -101,15 +95,8 @@ function parseFrontmatterBlock(raw: string): ParsedFrontmatterBlock | null {
     return null;
   }
 
-  const closingStart = closingMatch.index + (closingMatch[0].startsWith("\n") ? 1 : 0);
-  const closingLength = closingMatch[0].startsWith("\n")
-    ? closingMatch[0].length - 1
-    : closingMatch[0].length;
-  const frontmatterRaw = raw.slice(openLength, closingStart);
-  const bodyStart = closingStart + closingLength;
-
   return {
-    body: raw.slice(bodyStart),
-    frontmatterRaw: frontmatterRaw.trimEnd(),
+    body: raw.slice(closingMatcher.lastIndex),
+    frontmatterRaw: raw.slice(openLength, closingMatch.index),
   };
 }

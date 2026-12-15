@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test } from "vite-plus/test";
 
 import { cleanupTempDirectories, createTempDir } from "../helpers/create-temp-dir";
 import { parseArgs, SHARED_BOOLEAN_OPTIONS, SHARED_VALUE_OPTIONS } from "../../src/runner/args";
+import { repairRunnerAppConfig } from "../../src/runner";
 import {
   DEFAULT_ROOT,
   linkPluginFile,
@@ -305,6 +306,53 @@ describe("app.json enforced config", () => {
       spellcheck: false,
       trashOption: "local",
     });
+  });
+});
+
+describe("repairRunnerAppConfig", () => {
+  const required = { settingsPopoutWindow: false, spellcheck: false, trashOption: "local" };
+
+  test.each([undefined, "", "{broken", "null", "true", '["item"]', '"string"'])(
+    "seeds only app.json when the previous content is %j",
+    async (content) => {
+      const vault = await createTempDir(tempDirectories, "repair-");
+      const dir = path.join(vault, ".obsidian");
+      const app = path.join(dir, "app.json");
+      if (content !== undefined) {
+        await fs.mkdir(dir);
+        await fs.writeFile(app, content);
+      }
+
+      await repairRunnerAppConfig(vault);
+
+      expect(JSON.parse(await fs.readFile(app, "utf8"))).toEqual(required);
+      expect(await fs.readdir(dir)).toEqual(["app.json"]);
+    },
+  );
+
+  test("restores runner settings without losing unrelated settings or changing plugin order", async () => {
+    const vault = await createTempDir(tempDirectories, "repair-");
+    const dir = path.join(vault, ".obsidian");
+    const app = path.join(dir, "app.json");
+    const plugins = path.join(dir, "community-plugins.json");
+    const enabled = '["error-recorder", "podnotes"]\n';
+    const unrelated = { showLineNumber: true, options: { folders: ["Inbox"] } };
+    await fs.mkdir(dir);
+    await fs.writeFile(plugins, enabled);
+    await fs.writeFile(
+      app,
+      JSON.stringify({
+        ...unrelated,
+        settingsPopoutWindow: true,
+        spellcheck: true,
+        trashOption: "system",
+      }),
+    );
+
+    await repairRunnerAppConfig(vault);
+
+    expect(JSON.parse(await fs.readFile(app, "utf8"))).toEqual({ ...unrelated, ...required });
+    expect(await fs.readFile(plugins, "utf8")).toBe(enabled);
   });
 });
 

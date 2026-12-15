@@ -41,6 +41,9 @@ updates:
       - dependency-name: vite
       - dependency-name: "@voidzero-dev/vite-plus-core"
       - dependency-name: vitest
+      # Match the oldest supported Node.js major.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     groups:
       dev-dependencies:
         dependency-type: development

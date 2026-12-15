@@ -88,8 +88,15 @@ describe("execObsidian", () => {
   });
 });
 
+async function createProfileRoot(): Promise<string> {
+  // Keep the Linux CLI socket within 107 bytes regardless of the host's TMPDIR.
+  const root = await fs.mkdtemp("/tmp/obsidian profile-");
+  tempDirectories.push(root);
+  return root;
+}
+
 async function makeLaunchTarget(obsidianApp: string): Promise<LaunchTarget> {
-  const profileRoot = await createTempDir(tempDirectories, "profile-root-");
+  const profileRoot = await createProfileRoot();
   const instancePath = path.join(profileRoot, "instance");
   return {
     obsidianApp,
@@ -184,7 +191,7 @@ describe("launchObsidianInstance", () => {
     const { app, readLaunch } = await installXvfbStandIns(dir);
     vi.stubEnv("PATH", `${dir}${path.delimiter}${process.env.PATH ?? ""}`);
     vi.stubEnv("DISPLAY", "");
-    const profileRoot = path.join(dir, "profile root");
+    const profileRoot = await createProfileRoot();
     const instancePath = path.join(profileRoot, "instance");
     const target: LaunchTarget = {
       obsidianApp: path.relative(process.cwd(), app),
