@@ -11,6 +11,7 @@ export {
   linkPluginFile,
   provisionShellExports,
   provisionVault,
+  repairRunnerAppConfig,
   resolveProvisionOptions,
 } from "./provision";
 export {
