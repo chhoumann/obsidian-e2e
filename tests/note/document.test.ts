@@ -47,6 +47,39 @@ describe("note document model", () => {
     });
   });
 
+  test("recognizes empty frontmatter between adjacent fences", () => {
+    const body = "Body";
+    expect(parseNoteDocument(`---\n---\n${body}`)).toMatchObject({ frontmatter: {}, body });
+  });
+
+  test.each(["---", "..."])(
+    "accepts horizontal padding on opening and %s closing fences",
+    (end) => {
+      const raw = `--- \t\r\ntitle: Note\r\n${end}\t \r\n\r\nBody`;
+      expect(parseNoteDocument(raw)).toMatchObject({
+        frontmatter: { title: "Note" },
+        body: "\nBody",
+      });
+    },
+  );
+
+  test("keeps indented and partial fences inside a multiline value", () => {
+    const raw = "---\ntext: |\n  ---\n  ...\n  ---text\n---";
+    expect(parseNoteDocument(raw).frontmatter).toEqual({ text: "---\n...\n---text\n" });
+  });
+
+  test("preserves trailing spaces and blank lines when reading a keep-chomp scalar", () => {
+    const raw = "---\ntext: |+\n  one\n  two  \n\n---\nBody";
+    expect(parseNoteDocument(raw).frontmatter).toEqual({ text: "one\ntwo  \n\n" });
+  });
+
+  test("writes the last multiline value without trimming its trailing whitespace", () => {
+    const text = "one\ntwo  \n\n";
+    const raw = stringifyNoteDocument({ frontmatter: { text }, body: "Body" });
+    expect(raw).toBe("---\ntext: |+\n  one\n  two  \n\n---\nBody");
+    expect(parseNoteDocument(raw).frontmatter).toEqual({ text });
+  });
+
   test("serializes no-frontmatter documents to body-only output", () => {
     const raw = stringifyNoteDocument({
       body: "alpha\r\nbeta\r\n",
