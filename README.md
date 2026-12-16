@@ -56,8 +56,12 @@ points four npm scripts at the bin. The runner adds zero runtime dependencies
 - Two checkouts of the same plugin (e.g. a feature branch and `main`) each get a
   distinct vault name and a distinct `/tmp` profile, so their instances never
   fight over one `obsidian vault=dev`.
-- The profile lives under a private `HOME`, so the CLI socket, keychain links, and
-  `obsidian.json` registry are all scoped to that instance.
+- The profile lives under a private `HOME`, with a separate CLI socket and
+  `obsidian.json` registry. Runner and capture launches mute audio and use a mock
+  keychain on macOS. Use disposable profiles only. Stop old instances with
+  `obsidian-e2e stop` before upgrading to discard any previous host keychain link.
+  Profile preparation no longer creates that link. The explicit
+  `linkHostKeychains` helper remains available for signing workflows.
 - A version guard refuses to run against an Obsidian build below the plugin's
   `minAppVersion`, turning a false "missing API" failure into an explicit error.
 

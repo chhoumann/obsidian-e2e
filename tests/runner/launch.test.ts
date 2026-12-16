@@ -126,6 +126,8 @@ describe("launchObsidianInstance", () => {
       "--args",
       `--user-data-dir=${target.userDataPath}`,
       "--password-store=basic",
+      "--mute-audio",
+      "--use-mock-keychain",
     ]);
     expect(calls[0]?.options?.env?.HOME).toBe(target.obsidianHome);
   });
@@ -174,6 +176,7 @@ describe("launchObsidianInstance", () => {
       "--remote-debugging-port=0",
       `--user-data-dir=${target.userDataPath}`,
       "--password-store=basic",
+      "--mute-audio",
     ]);
     expect(spawned[0]?.env.HOME).toBe(target.obsidianHome);
     expect(spawned[0]?.env.WAYLAND_DISPLAY).toBeUndefined();

@@ -20,6 +20,16 @@ export function defaultObsidianExecutable(platform: NodeJS.Platform): string {
   );
 }
 
+/** Electron's basic password store alone does not isolate macOS Keychain. */
+export function isolatedProfileArgs(userDataPath: string, platform: NodeJS.Platform): string[] {
+  return [
+    `--user-data-dir=${userDataPath}`,
+    "--password-store=basic",
+    "--mute-audio",
+    ...(platform === "darwin" ? ["--use-mock-keychain"] : []),
+  ];
+}
+
 interface XvfbOptions {
   platform: NodeJS.Platform;
   xvfb?: boolean;

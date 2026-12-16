@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 
-import { defaultObsidianExecutable, type LaunchCommand, withXvfb } from "../core/launch-command";
+import {
+  defaultObsidianExecutable,
+  type LaunchCommand,
+  isolatedProfileArgs,
+  withXvfb,
+} from "../core/launch-command";
 import { privateHomeEnv } from "../env/resolve-env";
 import { toShellExports, writeJson } from "../runner/fs-utils";
 import { ensureSecureDir } from "../runner/security";
@@ -131,8 +136,7 @@ export function captureLaunchCommand(
   const app = options.obsidianApp ?? defaultObsidianExecutable(platform);
   const appArgs = [
     ...(platform === "linux" ? ["--no-sandbox"] : []),
-    `--user-data-dir=${profile.userDataPath}`,
-    "--password-store=basic",
+    ...isolatedProfileArgs(profile.userDataPath, platform),
     `--remote-debugging-port=${profile.cdpPort}`,
     `--force-device-scale-factor=${scale}`,
     ...(options.extraArgs ?? []),

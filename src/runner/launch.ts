@@ -4,7 +4,7 @@ import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
 
-import { withXvfb } from "../core/launch-command";
+import { isolatedProfileArgs, withXvfb } from "../core/launch-command";
 import { commandErrorMessage } from "../core/errors";
 import { privateHomeEnv } from "../env/resolve-env";
 import { ensureSecureDir } from "./security";
@@ -219,8 +219,7 @@ export async function launchObsidianInstance(
         args: [
           "--no-sandbox",
           "--remote-debugging-port=0",
-          `--user-data-dir=${target.userDataPath}`,
-          "--password-store=basic",
+          ...isolatedProfileArgs(target.userDataPath, platform),
         ],
         // An obsidian:// link relaunches the executable without --user-data-dir, so
         // Electron derives the profile from XDG_CONFIG_HOME. Pointing it here lets that
@@ -247,8 +246,7 @@ export async function launchObsidianInstance(
       "--env",
       `HOME=${target.obsidianHome}`,
       "--args",
-      `--user-data-dir=${target.userDataPath}`,
-      "--password-store=basic",
+      ...isolatedProfileArgs(target.userDataPath, platform),
     ],
     { env: obsidianEnv(target, deps) },
   );
