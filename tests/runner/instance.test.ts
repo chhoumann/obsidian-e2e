@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 
-import { afterEach, describe, expect, test } from "vite-plus/test";
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 
 import { makeConfigDir } from "../helpers/asar";
 import { cleanupTempDirectories, createTempDir } from "../helpers/create-temp-dir";
@@ -22,6 +22,7 @@ import type { InstanceOptions, ProvisionOptions } from "../../src/runner/types";
 const tempDirectories: string[] = [];
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await cleanupTempDirectories(tempDirectories);
 });
 
@@ -62,16 +63,6 @@ function makeInstanceOptions(cwd: string, overrides: OptionOverrides = {}): Inst
   );
 }
 
-async function exists(target: string): Promise<boolean> {
-  try {
-    await fs.lstat(target);
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
-}
-
 describe("resolveInstanceOptions", () => {
   test("derives instance paths, defaults, and userDataPath from provision + config", () => {
     const cwd = "/tmp/does-not-need-to-exist";
@@ -104,6 +95,9 @@ describe("prepareObsidianProfile", () => {
       profileRoot: "profiles",
     });
 
+    const host = await createTempDir(tempDirectories, "fake-home-");
+    await fs.mkdir(path.join(host, "Library", "Keychains"), { recursive: true });
+    vi.stubEnv("HOME", host);
     const profile = await prepareObsidianProfile({
       ...options,
       // Hermetic: never scan the real host config dir / copy a real asar.
@@ -115,13 +109,11 @@ describe("prepareObsidianProfile", () => {
 
     expect(registry.cli).toBe(true);
     expect(registry.updateDisabled).toBe(true);
-    const hostKeychains = path.join(process.env.HOME ?? "", "Library", "Keychains");
     const privateKeychains = path.join(options.obsidianHome, "Library", "Keychains");
-    if (await exists(hostKeychains)) {
-      await expect(fs.readlink(privateKeychains)).resolves.toBe(hostKeychains);
-    } else {
-      await expect(fs.lstat(privateKeychains)).rejects.toMatchObject({ code: "ENOENT" });
-    }
+    await expect(
+      fs.lstat(privateKeychains),
+      "private HOME must not expose host keychains",
+    ).rejects.toMatchObject({ code: "ENOENT" });
     expect(
       options.obsidianHome.startsWith(path.join(cwd, "profiles", "quickadd-worktree-a-")),
     ).toBe(true);

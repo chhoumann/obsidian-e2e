@@ -89,8 +89,6 @@ export interface PrepareProfileOptions extends InstanceOptions {
   bundledAsarCandidates?: string[];
   /** Injectable owner uid for the secure-dir guard (foreign-owner branch). */
   currentUid?: number | null;
-  /** Injectable host HOME for keychain linking (self-ref guard coverage). */
-  realHome?: string;
 }
 
 export interface PrepareProfileResult extends ProfileResult {
@@ -100,7 +98,7 @@ export interface PrepareProfileResult extends ProfileResult {
 
 /**
  * Create and validate the private profile tree, seed the app-code asar the guard
- * predicts, link host keychains, register the vault in `obsidian.json`, and write
+ * predicts, register the vault in `obsidian.json`, and write
  * the worktree marker. The marker's `appVersion` is PRESERVED across re-prepares:
  * it records the LAUNCH-time version (stamped by
  * {@link stampInstanceMarkerAppVersion}), so overwriting it here with a fresh
@@ -130,7 +128,6 @@ export async function prepareObsidianProfile(
     bundledAsarCandidates: options.bundledAsarCandidates,
   });
   await reconcileSandboxAppAsar(userDataPath, resolvedApp.newestCachedAsar);
-  await linkHostKeychains(options, options.realHome);
 
   const vaultId = stableVaultId(options.vaultPath);
   const obsidianJsonPath = path.join(userDataPath, "obsidian.json");

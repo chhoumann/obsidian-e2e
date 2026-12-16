@@ -24,7 +24,7 @@ import { assertObsidianMeetsMinAppVersion as realAssertObsidianMeetsMinAppVersio
  * Every function {@link ensureObsidianInstance} orchestrates is injectable so the
  * branch selection (reuse-and-reload vs launch-fresh), the version-mismatch throw,
  * and the marker-read-before-prepare ordering are table-testable with fakes. In
- * production only the version-guard / keychain injection fields are ever set (for
+ * production only the version-guard injection fields are ever set (for
  * hermetic tests of the underlying modules); the orchestration functions default
  * to the real module exports and the `exec` bundle threads the child-process
  * boundary into every launcher call.
@@ -47,9 +47,8 @@ export interface EnsureDependencies {
   /** Injectable version-guard inputs so tests never scan the real host config dir. */
   obsidianConfigDir?: string;
   bundledAsarCandidates?: string[];
-  /** Injectable secure-dir owner uid and host HOME for the profile prep. */
+  /** Injectable secure-dir owner uid for the profile prep. */
   currentUid?: number | null;
-  realHome?: string;
 }
 
 export interface EnsureResult {
@@ -105,7 +104,6 @@ export async function ensureObsidianInstance(
     obsidianConfigDir: deps.obsidianConfigDir,
     bundledAsarCandidates: deps.bundledAsarCandidates,
     ...("currentUid" in deps ? { currentUid: deps.currentUid } : {}),
-    ...("realHome" in deps ? { realHome: deps.realHome } : {}),
   });
   // Set once here so no downstream caller (spawn, print-env) can read a stale path.
   options.userDataPath = profile.userDataPath;

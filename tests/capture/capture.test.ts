@@ -141,6 +141,7 @@ describe("capture launch", () => {
       "-screen 0 3840x3200x24",
     ]);
     expect(command.args).toContain("/opt/Obsidian/obsidian");
+    expect(command.args).toContain("--mute-audio");
     expect(command.args).toContain("--remote-debugging-port=9333");
     expect(command.args).toContain("--force-device-scale-factor=2");
     expect(command.args).toContain(`--user-data-dir=${profile.home}/.config/obsidian`);
@@ -220,6 +221,9 @@ describe("capture launch", () => {
     expect(command.file).toBe("/Applications/Obsidian.app/Contents/MacOS/Obsidian");
     expect(command.args).not.toContain("--no-sandbox");
     expect(command.args).toContain("--remote-debugging-port=9444");
+    expect(command.args).toContain("--use-mock-keychain");
+    expect(command.args).toContain("--mute-audio");
+    expect(command.args).toContain("--password-store=basic");
   });
 
   test("unsupported platforms need an explicit executable", () => {
