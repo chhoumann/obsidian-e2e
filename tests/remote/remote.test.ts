@@ -328,3 +328,58 @@ stop
     );
   }
 });
+
+test("Forge pins one Linux host using CLI, environment, then config precedence", async () => {
+  const { cwd } = await fixture('remote:{host:"configured"}');
+  const args = ["run", "--backend", "forge"];
+  const env = { OBSIDIAN_E2E_FORGE_HOST: "environment" };
+  for (const [request, expected] of [
+    [await preview(cwd, args), "configured"],
+    [await preview(cwd, args, env), "environment"],
+    [await preview(cwd, [...args, "--host", "chosen"], env), "chosen"],
+  ] as const) {
+    const flags = request.argv.slice(0, request.argv.indexOf("--"));
+    expect(flags.filter((_, i) => flags[i - 1] === "--host")).toEqual([expected]);
+    expect(flags[flags.indexOf("--label") + 1]).toBe("linux");
+    for (const flag of ["--permanent-only", "--pool", "--allow-paid", "--cache"])
+      expect(flags).not.toContain(flag);
+  }
+});
+
+test("rejects --permanent-only with any source of Forge host", async () => {
+  const { cwd } = await fixture();
+  const args = ["run", "--backend", "forge", "--permanent-only"];
+  const conflict = /--host.*--permanent-only/;
+  await expect(preview(cwd, [...args, "--host", "worker"])).rejects.toThrow(conflict);
+  await expect(preview(cwd, args, { OBSIDIAN_E2E_FORGE_HOST: "worker" })).rejects.toThrow(conflict);
+  const configured = await fixture('remote:{host:"worker"}');
+  await expect(preview(configured.cwd, args)).rejects.toThrow(conflict);
+});
+
+test.each(["", "  ", "-worker", " --pool"])("rejects invalid Forge host %j", async (host) => {
+  const { cwd } = await fixture();
+  const args = ["test", "--backend", "forge"];
+  await expect(preview(cwd, [...args, "--host=" + host])).rejects.toThrow(/--host/);
+  await expect(preview(cwd, args, { OBSIDIAN_E2E_FORGE_HOST: host })).rejects.toThrow(/--host/);
+  const configured = await fixture(`remote:{host:${JSON.stringify(host)}}`);
+  await expect(preview(configured.cwd, args)).rejects.toThrow(/remote.host|--host/);
+});
+
+test("auto cannot silently run a pinned job on Docker", async () => {
+  const { cwd, write } = await fixture();
+  await write("docker", "", 0o755);
+  await expect(
+    preview(cwd, ["test"], { PATH: cwd, OBSIDIAN_E2E_FORGE_HOST: "worker" }),
+  ).rejects.toThrow(/--host.*Forge/);
+});
+
+test("explicit Docker ignores Forge defaults but refuses an explicit host pin", async () => {
+  const { cwd } = await fixture('remote:{host:"worker"}');
+  const args = ["run", "--backend", "docker"];
+  const { argv } = await preview(cwd, args, { OBSIDIAN_E2E_FORGE_HOST: "other" });
+  expect(argv[0]).toBe("docker");
+  expect(argv).not.toContain("--host");
+  await expect(preview(cwd, [...args, "--host", "worker"])).rejects.toThrow(
+    /--host requires Forge/,
+  );
+});

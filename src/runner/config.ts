@@ -99,6 +99,7 @@ function resolveRemoteConfig(value: unknown, source: string): RemoteConfig | und
   if (value === undefined) return undefined;
   if (!isRecord(value)) throw new Error(`${source} has invalid "remote": expected an object.`);
   return {
+    host: optionalString(value.host, "remote.host", source),
     include: optionalStringArray(value.include, "remote.include", source),
     labels: optionalStringArray(value.labels, "remote.labels", source),
     image: optionalString(value.image, "remote.image", source),

@@ -216,8 +216,13 @@ arguments must be safe to share with the backend.
   on the desktop. Image selection uses `--image`, `OBSIDIAN_E2E_FORGE_IMAGE`,
   `remote.image`, then `obsidian-e2e:1`.
 - Forge always requires `--label linux`. Repeat `--label` or set
-  `remote.labels` to require additional labels. Placement is automatic and
-  uncached. Use `--permanent-only` to restrict placement. `--project` defaults
+  `remote.labels` to require additional labels. Placement defaults to automatic
+  and uncached. To pin one permanent Linux worker, use
+  `obsidian-e2e remote test --backend forge --host linux-worker`. The host
+  comes from `--host`, `OBSIDIAN_E2E_FORGE_HOST`, then `remote.host`. Its name
+  must be nonempty and cannot start with `-`. A pin prevents automatic fallback
+  to Docker. To allow any permanent worker, use `--permanent-only` with no
+  host set. The two placement options are mutually exclusive. `--project` defaults
   to the plugin ID. `--idempotency-key` overrides the generated key. The
   positive timeout comes from `--timeout`, `OBSIDIAN_E2E_FORGE_TIMEOUT`,
   `remote.timeout`, then `10m`. Forge collects output from `/out`.

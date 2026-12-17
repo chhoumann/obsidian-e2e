@@ -13,6 +13,7 @@ Run Vitest, an Obsidian CLI command, a shell command or a capture on Linux Xvfb.
   --dry-run                    Print files and argv without building or submitting
   --save-logs                  Save Obsidian logs even on success
   --out-dir <dir>              Docker output directory
+  --host <name>                Pin a Forge worker (exclusive with --permanent-only)
   --project <name>             Forge project (default plugin ID)
   --timeout <duration>         Forge timeout (default 10m)
   --label <name>               Extra required Forge label (repeatable, linux always required)
@@ -35,6 +36,7 @@ export async function runRemoteCli(
       config: { type: "string" },
       include: { type: "string", multiple: true },
       label: { type: "string", multiple: true },
+      host: { type: "string" },
       project: { type: "string" },
       timeout: { type: "string" },
       "idempotency-key": { type: "string" },
@@ -56,6 +58,7 @@ export async function runRemoteCli(
     args: positionals,
     backend: values.backend as RemoteOptions["backend"],
     image: values.image,
+    host: values.host,
     project: values.project,
     timeout: values.timeout,
     worktree: values.worktree,

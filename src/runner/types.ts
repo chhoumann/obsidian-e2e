@@ -40,6 +40,7 @@ export interface ResolvedAndroidConfig {
 }
 
 export interface RemoteConfig {
+  host?: string;
   include?: string[];
   labels?: string[];
   image?: string;

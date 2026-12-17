@@ -16,6 +16,7 @@ export interface RemoteOptions {
   include?: string[];
   backend?: "auto" | "forge" | "docker";
   image?: string;
+  host?: string;
   project?: string;
   timeout?: string;
   labels?: string[];
@@ -73,15 +74,23 @@ export async function runRemote(
   const cwd = options.cwd ?? process.cwd();
   const root = await fs.realpath(path.resolve(cwd, options.worktree ?? "."));
   const forge = env.OBSIDIAN_E2E_FORGE_BIN ?? "forge";
-  const backend = await selectBackend(
-    options.backend ?? env.OBSIDIAN_E2E_REMOTE_BACKEND ?? "auto",
-    forge,
-    env,
-    cwd,
-  );
+  const requested = options.backend ?? env.OBSIDIAN_E2E_REMOTE_BACKEND ?? "auto";
+  const backend = await selectBackend(requested, forge, env, cwd);
   const configPath = await checkedPath(root, options.config ?? CONFIG_FILE_NAME);
   const config = await loadRunnerConfig(root, path.join(root, configPath));
   const { pluginId, remote } = config;
+  const host = (
+    options.host ??
+    (requested === "docker" ? undefined : (env.OBSIDIAN_E2E_FORGE_HOST ?? remote?.host))
+  )?.trim();
+  if (host !== undefined) {
+    if (!host || host.startsWith("-"))
+      throw new Error("--host requires a non-empty name that does not start with '-'.");
+    if (options.permanentOnly)
+      throw new Error("--host and --permanent-only are mutually exclusive.");
+    if (backend !== "forge")
+      throw new Error("--host requires Forge. Install Forge or remove the host pin.");
+  }
   const image = options.image ?? env.OBSIDIAN_E2E_FORGE_IMAGE ?? remote?.image ?? "obsidian-e2e:1";
   if (!image.trim() || image.startsWith("-")) throw new Error("Expected a container image name.");
   const timeout = options.timeout ?? env.OBSIDIAN_E2E_FORGE_TIMEOUT ?? remote?.timeout ?? "10m";
@@ -125,6 +134,7 @@ export async function runRemote(
             "--idempotency-key",
             options.idempotencyKey ??
               `obsidian-e2e:${pluginId}:${command}:${Date.now()}-${randomUUID()}`,
+            ...(host ? ["--host", host] : []),
             ...(options.permanentOnly ? ["--permanent-only"] : []),
             "--",
             ...container,
