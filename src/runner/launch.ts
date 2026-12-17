@@ -10,11 +10,17 @@ import {
   type DispatchState,
 } from "../core/dispatch";
 import { WaitForTimeoutError, commandErrorMessage } from "../core/errors";
-import { isolatedProfileArgs, withXvfb } from "../core/launch-command";
+import {
+  assertGuiLaunchAllowed,
+  type GuiLaunchOptions,
+  isolatedProfileArgs,
+  withXvfb,
+} from "../core/launch-command";
 import { executeCommand } from "../core/transport";
 import type { CommandTransport } from "../core/types";
 import { waitForValue } from "../core/wait";
 import { privateHomeEnv } from "../env/resolve-env";
+import { isExecutableFile } from "./fs-utils";
 import { ensureSecureDir } from "./security";
 import type { ReadyProbe } from "./types";
 
@@ -52,6 +58,7 @@ export type SpawnDetachedFn = (
 ) => Promise<void>;
 
 export interface ObsidianExecDependencies {
+  env?: NodeJS.ProcessEnv;
   execFile?: ExecFileFn;
   transport?: CommandTransport;
   /**
@@ -85,7 +92,7 @@ export interface InstanceReadyTarget extends VaultExecTarget {
   vaultPath: string;
 }
 
-export interface LaunchTarget {
+export interface LaunchTarget extends GuiLaunchOptions {
   obsidianApp: string;
   obsidianHome: string;
   userDataPath: string;
@@ -121,15 +128,6 @@ const defaultSpawnDetached: SpawnDetachedFn = async (file, args, { env, cwd, log
     await log.close();
   }
 };
-
-async function isExecutableFile(file: string): Promise<boolean> {
-  try {
-    await fs.access(file, fs.constants.X_OK);
-    return (await fs.stat(file)).isFile();
-  } catch {
-    return false;
-  }
-}
 
 const defaultSocketExists = async (socketPath: string): Promise<boolean> => {
   try {
@@ -194,7 +192,7 @@ function obsidianEnv(
   target: { obsidianHome: string },
   deps?: ObsidianExecDependencies,
 ): NodeJS.ProcessEnv {
-  return privateHomeEnv(target.obsidianHome, process.env, resolvePlatform(deps));
+  return privateHomeEnv(target.obsidianHome, deps?.env ?? process.env, resolvePlatform(deps));
 }
 
 /** Run the `obsidian` CLI against the isolated HOME via core transport/dispatch with a bounded timeout. */
@@ -310,6 +308,7 @@ export async function launchObsidianInstance(
     return;
   }
 
+  assertGuiLaunchAllowed(platform, deps?.env ?? process.env, target);
   await resolveExec(deps)(
     "/usr/bin/open",
     [

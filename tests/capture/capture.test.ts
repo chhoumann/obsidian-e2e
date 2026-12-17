@@ -681,3 +681,21 @@ describe("CdpClient extensions", () => {
     ).rejects.toThrow(/No matching page target on CDP port 9333/);
   });
 });
+
+test("uses Linux executable defaults and avoids Docker shared memory", () => {
+  const options = {
+    vaultPath: "/v",
+    platform: "linux" as const,
+    xvfb: false,
+    env: { OBSIDIAN_APP: "app", OBSIDIAN_BINARY: "binary" },
+  };
+  const profile = resolveCaptureProfile(options);
+  expect(captureLaunchCommand(options, profile).file).toBe("app");
+  expect(
+    captureLaunchCommand({ ...options, env: { OBSIDIAN_BINARY: "binary" } }, profile).file,
+  ).toBe("binary");
+  expect(captureLaunchCommand({ ...options, obsidianApp: "explicit" }, profile).file).toBe(
+    "explicit",
+  );
+  expect(captureLaunchCommand(options, profile).args).toContain("--disable-dev-shm-usage");
+});

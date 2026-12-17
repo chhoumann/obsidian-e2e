@@ -6,6 +6,8 @@ import path from "node:path";
 import process from "node:process";
 
 import {
+  assertGuiLaunchAllowed,
+  type GuiLaunchOptions,
   defaultObsidianExecutable,
   type LaunchCommand,
   isolatedProfileArgs,
@@ -25,7 +27,7 @@ export { DEFAULT_XVFB_SCREEN } from "../core/launch-command";
  * test instance so capture work never disturbs (or is disturbed by) the
  * start/run/reload lifecycle, and so the DPR is real rather than emulated.
  */
-export interface CaptureLaunchOptions {
+export interface CaptureLaunchOptions extends GuiLaunchOptions {
   /** Existing vault folder to open (e.g. one laid down by `obsidian-e2e provision`). */
   vaultPath: string;
   /** Profile root; defaults to `/tmp/obsidian-e2e-capture-<port>`. */
@@ -54,7 +56,9 @@ export interface CaptureProfile {
   warnings: string[];
 }
 
-export type CaptureLaunchCommand = LaunchCommand;
+export interface CaptureLaunchCommand extends LaunchCommand, GuiLaunchOptions {
+  platform?: NodeJS.Platform;
+}
 
 function captureVaultId(vaultPath: string): string {
   return crypto.createHash("sha256").update(path.resolve(vaultPath)).digest("hex").slice(0, 16);
@@ -133,7 +137,7 @@ export function captureLaunchCommand(
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const scale = options.scale ?? DEFAULT_CAPTURE_SCALE;
-  const app = options.obsidianApp ?? defaultObsidianExecutable(platform);
+  const app = options.obsidianApp ?? defaultObsidianExecutable(platform, env);
   const appArgs = [
     ...(platform === "linux" ? ["--no-sandbox"] : []),
     ...isolatedProfileArgs(profile.userDataPath, platform),
@@ -141,15 +145,20 @@ export function captureLaunchCommand(
     `--force-device-scale-factor=${scale}`,
     ...(options.extraArgs ?? []),
   ];
-  return withXvfb(
-    { file: app, args: appArgs, env: privateHomeEnv(profile.home, env, platform) },
-    {
-      platform,
-      xvfb: options.xvfb,
-      screen: options.screen,
-      authDir: profile.home,
-    },
-  );
+  return {
+    platform,
+    allowGui: options.allowGui,
+    headlessOnly: options.headlessOnly,
+    ...withXvfb(
+      { file: app, args: appArgs, env: privateHomeEnv(profile.home, env, platform) },
+      {
+        platform,
+        xvfb: options.xvfb,
+        screen: options.screen,
+        authDir: profile.home,
+      },
+    ),
+  };
 }
 
 export function captureShellExports(profile: Omit<CaptureProfile, "warnings">): string {
@@ -171,6 +180,7 @@ export async function runCaptureInstance(
   command: CaptureLaunchCommand,
   log: (line: string) => void = (line) => process.stderr.write(`${line}\n`),
 ): Promise<number> {
+  assertGuiLaunchAllowed(command.platform ?? process.platform, command.env, command);
   // Own process group: xvfb-run -> Xvfb + Obsidian (+ helpers). Signalling only
   // the wrapper orphaned Obsidian and Xvfb (still holding the CDP port).
   const group = process.platform !== "win32";

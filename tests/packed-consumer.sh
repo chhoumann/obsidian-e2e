@@ -15,7 +15,17 @@ node -p 'JSON.stringify({
 cat > "$consumer/restart.mts" <<'EOF'
 import assert from "node:assert/strict";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { repairRunnerAppConfig } from "obsidian-e2e/runner";
+import { repairRunnerAppConfig, runRemote } from "obsidian-e2e/runner";
+
+await writeFile("obsidian-e2e.config.mjs", 'export default { pluginId: "demo" };');
+await writeFile("manifest.json", "{}");
+await writeFile("main.js", "");
+let preview = "";
+assert.equal(await runRemote("run", {
+  backend: "forge", dryRun: true, stdout: text => { preview += text; },
+}), 0);
+assert.deepEqual(JSON.parse(preview).files, ["main.js", "manifest.json", "obsidian-e2e.config.mjs", "package.json"]);
+console.log("Packed runner previewed remote run on", process.version);
 
 await mkdir(".obsidian");
 await writeFile(".obsidian/app.json", "");

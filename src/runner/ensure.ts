@@ -167,6 +167,8 @@ export async function ensureObsidianInstance(
     reused = true;
   } else {
     const launchTarget = {
+      headlessOnly: options.headlessOnly,
+      allowGui: options.allowGui,
       obsidianApp: options.obsidianApp,
       obsidianHome: options.obsidianHome,
       userDataPath: options.userDataPath,

@@ -445,3 +445,37 @@ describe("provision --print-env stdout hygiene", () => {
     expect(stdout_).toContain("export QUICKADD_E2E_VAULT_PATH=");
   });
 });
+
+test.each(["run", "start"])(
+  "%s passes GUI policy and Linux executable overrides through the CLI",
+  async (sub) => {
+    const cwd = await createTempDir(tempDirectories, "launch-cli-");
+    await fs.writeFile(
+      path.join(cwd, "obsidian-e2e.config.mjs"),
+      'export default { pluginId:"sample" };',
+    );
+    for (const explicit of [true, false]) {
+      const args = explicit
+        ? ["--allow-gui", "--obsidian-app", "app", "--obsidian-bin", "bin"]
+        : ["--headless-only"];
+      const seen: InstanceOptions[] = [];
+      await runObsidianE2ECli([sub, "--profile-root", cwd, ...args], {
+        cwd,
+        stdout: () => {},
+        env: { OBSIDIAN_BINARY: "fallback", OBSIDIAN_CLI: "client" },
+        exec: { platform: "linux", socketExists: async () => false },
+        ensureObsidianInstance: (options, config) => {
+          seen.push(options);
+          return stubEnsure(options, config);
+        },
+        spawn: makeSpawn({ code: 0, signal: null }),
+      });
+      expect(seen[0]).toMatchObject({
+        allowGui: explicit,
+        headlessOnly: !explicit,
+        obsidianApp: explicit ? "app" : "fallback",
+        obsidianBin: explicit ? "bin" : "client",
+      });
+    }
+  },
+);

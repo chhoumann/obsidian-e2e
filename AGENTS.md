@@ -75,3 +75,9 @@ These commands map to their corresponding tools. For example, `vp dev --port 300
 - [ ] Run `vp check` and `vp test` to validate changes.
 
 <!--VITE PLUS END-->
+
+## Clean checkout without a global vp
+
+If `vp` is missing from PATH, bootstrap the pinned local CLI with
+`pnpm install --frozen-lockfile`. Then use `pnpm exec vp check` and
+`pnpm exec vp test`, or prefix other `vp` commands with `pnpm exec`.

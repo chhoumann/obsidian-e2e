@@ -159,3 +159,18 @@ describe("resolveRunnerConfig android block", () => {
     ).toThrow(/invalid "android.cdpPort"/);
   });
 });
+
+test.each([
+  [
+    { OBSIDIAN_APP: "app", OBSIDIAN_BINARY: "binary", OBSIDIAN_CLI: "cli", OBSIDIAN_BIN: "bin" },
+    "app",
+    "cli",
+  ],
+  [{ OBSIDIAN_BINARY: "binary", OBSIDIAN_BIN: "bin" }, "binary", "bin"],
+] as const)("Linux executable and CLI defaults from %j", (env, appName, obsidianBin) => {
+  const raw = { pluginId: "demo" };
+  const runtime = { env, platform: "linux" as const };
+  expect(resolveRunnerConfig(raw, "config", runtime)).toMatchObject({ appName, obsidianBin });
+  const explicit = { ...raw, appName: "configured", obsidianBin: "configured-cli" };
+  expect(resolveRunnerConfig(explicit, "config", runtime)).toMatchObject(explicit);
+});

@@ -12,9 +12,43 @@ export interface LaunchCommand {
   cwd?: string;
 }
 
-export function defaultObsidianExecutable(platform: NodeJS.Platform): string {
+export interface GuiLaunchOptions {
+  allowGui?: boolean;
+  headlessOnly?: boolean;
+}
+
+export function assertGuiLaunchAllowed(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv,
+  options: GuiLaunchOptions,
+): void {
+  const enabled = (value?: string) => value === "1" || value === "true";
+  if (platform !== "darwin" || options.allowGui || enabled(env.OBSIDIAN_E2E_ALLOW_MACOS_GUI))
+    return;
+  const automated = [
+    "CI",
+    "ORCA_AGENT_SESSION_ID",
+    "ORCA_TERMINAL_HANDLE",
+    "CODEX_THREAD_ID",
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+  ].some((key) => env[key]);
+  if (automated || options.headlessOnly || enabled(env.OBSIDIAN_E2E_HEADLESS_ONLY)) {
+    throw new Error(
+      "macOS Obsidian.app has no headless mode. It opens a visible window and steals focus even with open -g. " +
+        "Use obsidian-e2e remote test or obsidian-e2e remote run for headless Linux Xvfb, or run on a Linux Xvfb host. " +
+        "Use --allow-gui or OBSIDIAN_E2E_ALLOW_MACOS_GUI=1 only when an interactive macOS desktop window is explicitly requested.",
+    );
+  }
+}
+
+export function defaultObsidianExecutable(
+  platform: NodeJS.Platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
   if (platform === "darwin") return "/Applications/Obsidian.app/Contents/MacOS/Obsidian";
-  if (platform === "linux") return "/opt/Obsidian/obsidian";
+  if (platform === "linux")
+    return env.OBSIDIAN_APP || env.OBSIDIAN_BINARY || "/opt/Obsidian/obsidian";
   throw new Error(
     `No default Obsidian executable for ${platform} (untested platform); pass --obsidian-app <path>`,
   );
@@ -26,6 +60,7 @@ export function isolatedProfileArgs(userDataPath: string, platform: NodeJS.Platf
     `--user-data-dir=${userDataPath}`,
     "--password-store=basic",
     "--mute-audio",
+    ...(platform === "linux" ? ["--disable-dev-shm-usage"] : []),
     ...(platform === "darwin" ? ["--use-mock-keychain"] : []),
   ];
 }

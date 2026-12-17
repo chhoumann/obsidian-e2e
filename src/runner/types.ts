@@ -1,4 +1,5 @@
 import type { Dirent } from "node:fs";
+import type { GuiLaunchOptions } from "../core/launch-command";
 
 /**
  * How the launcher confirms a plugin is live in the target vault. The `match`
@@ -38,6 +39,14 @@ export interface ResolvedAndroidConfig {
   bootTimeoutMs: number;
 }
 
+export interface RemoteConfig {
+  host?: string;
+  include?: string[];
+  labels?: string[];
+  image?: string;
+  timeout?: string;
+}
+
 /**
  * Per-repo runner config, authored as `obsidian-e2e.config.mjs` at the worktree
  * root. Only `pluginId` is required; every other field has a default applied by
@@ -55,6 +64,7 @@ export interface RunnerConfig {
   profileRoot?: string;
   appName?: string;
   obsidianBin?: string;
+  remote?: RemoteConfig;
   android?: AndroidConfig;
 }
 
@@ -72,6 +82,7 @@ export interface ResolvedRunnerConfig {
   appName: string;
   obsidianBin: string;
   /** Undefined when the config has no `android` block; the `android` subcommands then refuse to run. */
+  remote?: RemoteConfig;
   android?: ResolvedAndroidConfig;
 }
 
@@ -105,7 +116,7 @@ export interface ProvisionResult {
   worktreePath: string;
 }
 
-export interface InstanceRawOptions extends ProvisionRawOptions {
+export interface InstanceRawOptions extends ProvisionRawOptions, GuiLaunchOptions {
   launch?: boolean;
   obsidianApp?: string;
   obsidianBin?: string;
@@ -113,7 +124,7 @@ export interface InstanceRawOptions extends ProvisionRawOptions {
   skipVersionGuard?: boolean;
 }
 
-export interface InstanceOptions extends ProvisionOptions {
+export interface InstanceOptions extends ProvisionOptions, GuiLaunchOptions {
   instanceId: string;
   instancePath: string;
   launch: boolean;
