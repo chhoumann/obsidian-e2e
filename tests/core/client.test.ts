@@ -880,7 +880,7 @@ describe("createObsidianClient", () => {
       stdout: [
         "main (788f2fbccb2b2bd8)",
         "└── tabs (fd6cc83bba7021a1)",
-        "    └── [markdown] Hermes Agent on revos (9f9ab6a17f3ea4dd)",
+        "    └── [markdown] Meeting notes (9f9ab6a17f3ea4dd)",
         "left (6e16f7fccad911e0)",
         "└── tabs (ef8b61f48870e81e)",
         "    ├── [file-explorer] Files (819c55e1babe790c)",
@@ -901,8 +901,8 @@ describe("createObsidianClient", () => {
               {
                 children: [],
                 id: "9f9ab6a17f3ea4dd",
-                label: "Hermes Agent on revos",
-                title: "Hermes Agent on revos",
+                label: "Meeting notes",
+                title: "Meeting notes",
                 viewType: "markdown",
               },
             ],

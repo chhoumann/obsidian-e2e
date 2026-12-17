@@ -2,7 +2,6 @@ import { spawn as realSpawn } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 
-import { runRemoteCli } from "../remote/cli";
 import { commandErrorMessage } from "../core/errors";
 import { privateHomeEnv } from "../env/resolve-env";
 import {
@@ -71,7 +70,7 @@ export interface CliDependencies {
   android?: AndroidCliDependencies;
 }
 
-const SUBCOMMANDS = ["provision", "start", "stop", "run", "android", "capture", "remote"] as const;
+const SUBCOMMANDS = ["provision", "start", "stop", "run", "android", "capture"] as const;
 type Subcommand = (typeof SUBCOMMANDS)[number];
 
 const PROVISION_SPEC: ArgsParserSpec = {
@@ -193,8 +192,6 @@ export async function runObsidianE2ECli(
       ...deps.android,
     });
   }
-
-  if (maybeSubcommand === "remote") return runRemoteCli(rest, deps);
 
   // Capture primitives need no runner config: they talk to any Obsidian window
   // exposing CDP (typically one started by `capture launch`).
@@ -454,9 +451,7 @@ function isSubcommand(value: string): value is Subcommand {
   return (SUBCOMMANDS as readonly string[]).includes(value);
 }
 
-function specFor(
-  subcommand: Exclude<Subcommand, "android" | "capture" | "remote">,
-): ArgsParserSpec {
+function specFor(subcommand: Exclude<Subcommand, "android" | "capture">): ArgsParserSpec {
   switch (subcommand) {
     case "provision":
       return PROVISION_SPEC;
@@ -527,7 +522,6 @@ function topLevelHelp(): string {
     "  start       Provision, prepare the profile, and bring the instance up and verified.",
     "  stop        Terminate this worktree's instance and remove its profile.",
     "  run         Forward a command to the obsidian CLI, launching the instance if needed.",
-    "  remote      Run test, run, exec or capture on Linux Xvfb via Forge or Docker.",
     "  android     Drive the real Obsidian Android app on an emulator (start|stop|run).",
     "  capture     Screenshot/recording primitives over CDP (launch|prepare|screenshot|record|...).",
     "",
@@ -535,7 +529,7 @@ function topLevelHelp(): string {
   ].join("\n");
 }
 
-function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture" | "remote">): string {
+function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture">): string {
   switch (subcommand) {
     case "provision":
       return [
@@ -560,8 +554,10 @@ function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture" | 
         SHARED_FLAGS,
         "  --print-env             emit `export OBSIDIAN_E2E_*` lines on stdout for eval",
         "  --no-launch             prepare the profile only; do not launch or verify",
-        "  --headless-only         refuse macOS GUI launches",
-        "  --allow-gui             explicitly permit a visible macOS window",
+        "  --headless-only         never open a visible macOS window",
+        "                          (OBSIDIAN_E2E_HEADLESS_ONLY=1)",
+        "  --allow-gui             open a visible macOS window in CI or agent sessions",
+        "                          (OBSIDIAN_E2E_ALLOW_GUI=1)",
         "  --skip-version-guard    skip the minAppVersion / mid-session update guard",
       ].join("\n");
     case "stop":
@@ -590,8 +586,10 @@ function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture" | 
         "Flags:",
         SHARED_FLAGS,
         "  --reload                redeploy like `start` first: reload and verify the plugin",
-        "  --headless-only         refuse macOS GUI launches",
-        "  --allow-gui             explicitly permit a visible macOS window",
+        "  --headless-only         never open a visible macOS window",
+        "                          (OBSIDIAN_E2E_HEADLESS_ONLY=1)",
+        "  --allow-gui             open a visible macOS window in CI or agent sessions",
+        "                          (OBSIDIAN_E2E_ALLOW_GUI=1)",
         "  --skip-version-guard    skip the minAppVersion / mid-session update guard",
       ].join("\n");
   }

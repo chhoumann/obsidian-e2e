@@ -63,7 +63,7 @@ test.each([
         : { [key]: "false" };
   const { runner, capture, execFile } = await launches(env, { headlessOnly: key === "flag" });
   const message =
-    /Obsidian.app.*visible.*focus.*open -g.*remote test.*remote run.*--allow-gui.*OBSIDIAN_E2E_ALLOW_MACOS_GUI=1/;
+    /automated macOS session.*no headless mode.*steals focus.*Linux.*xvfb-run.*--allow-gui.*OBSIDIAN_E2E_ALLOW_GUI=1/;
   await Promise.all([
     expect(runner()).rejects.toThrow(message),
     expect(capture()).rejects.toThrow(message),
@@ -78,7 +78,7 @@ test.each(["1", "true", "flag", "interactive"])(
     const { runner, capture, execFile } = await launches(
       {
         CI: requested ? "yes" : "",
-        OBSIDIAN_E2E_ALLOW_MACOS_GUI: key,
+        OBSIDIAN_E2E_ALLOW_GUI: key,
         OBSIDIAN_E2E_HEADLESS_ONLY: requested ? "true" : "0",
       },
       { allowGui: key === "flag", headlessOnly: requested },

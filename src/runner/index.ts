@@ -118,11 +118,8 @@ export type {
   ReadyProbe,
   ReapOptions,
   ReapResult,
-  RemoteConfig,
   ResolvedRunnerConfig,
   RunnerConfig,
   StopOptions,
   StopResult,
 } from "./types";
-export { runRemote } from "../remote/run";
-export type { RemoteOptions, RemoteCommand } from "../remote/run";

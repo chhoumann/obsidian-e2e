@@ -36,7 +36,7 @@ Requirements:
 - `obsidian-e2e/capture`
   - screenshot/recording primitives over CDP (see "Screenshots And Recordings")
 - `obsidian-e2e` bin
-  - the `obsidian-e2e <provision|start|stop|run|android|capture|remote>` command
+  - the `obsidian-e2e <provision|start|stop|run|android|capture>` command
 
 ## Instance Runner (CLI)
 
@@ -51,23 +51,22 @@ Each consumer keeps a small `obsidian-e2e.config.mjs` at the worktree root and
 points four npm scripts at the bin. The runner adds zero runtime dependencies
 (Node stdlib only).
 
-### Keep macOS automation headless
+### Automated runs on macOS
 
-Obsidian.app has no headless mode on macOS. Even `open -g` opens a visible
-window and can steal focus. Use `obsidian-e2e remote test` or
-`obsidian-e2e remote run` for automation, or run directly on a Linux Xvfb host.
+Obsidian has no headless mode on macOS. Its desktop window appears on screen
+and steals focus, even when launched in the background. So on macOS, `start`,
+`run` and `capture launch` refuse to open a new window in automated sessions,
+detected by a nonempty `CI`, `ORCA_AGENT_SESSION_ID`, `ORCA_TERMINAL_HANDLE`,
+`CODEX_THREAD_ID`, `CLAUDECODE` or `CLAUDE_CODE` (including `CI=false`). To
+apply the same rule in any shell, pass `--headless-only` or set
+`OBSIDIAN_E2E_HEADLESS_ONLY=1`. Provisioning, `start --no-launch` and reuse of
+a running instance still work.
 
-On macOS, `start`, `run` and `capture launch` refuse to open a new window when
-any of `CI`, `ORCA_AGENT_SESSION_ID`, `ORCA_TERMINAL_HANDLE`, `CODEX_THREAD_ID`,
-`CLAUDECODE` or `CLAUDE_CODE` is nonempty (including `CI=false`). To apply the
-same rule in any shell, pass `--headless-only` or set
-`OBSIDIAN_E2E_HEADLESS_ONLY=1`. Provisioning, `start --no-launch` and reuse
-of a running instance are still available.
-
-Only when you explicitly want an interactive desktop window, pass
-`--allow-gui` or set `OBSIDIAN_E2E_ALLOW_MACOS_GUI=1`. This overrides both
-checks. Both switches also accept `true` in the environment. Programmatic
-launch options are `headlessOnly` and `allowGui`.
+Run automated suites headlessly on Linux instead (see
+[Headless Linux](#headless-linux-xvfb--docker--ci)). When a visible macOS
+window is intentional, pass `--allow-gui` or set `OBSIDIAN_E2E_ALLOW_GUI=1`.
+This overrides both checks. Both environment switches accept `1` or `true`.
+The programmatic launch options are `allowGui` and `headlessOnly`.
 
 ### Why worktree isolation
 
@@ -99,7 +98,7 @@ export default {
   vaultPrefix: "your-plugin", // default: pluginId. Vault name is `${vaultPrefix}-${worktree basename}`
   pluginArtifacts: ["manifest.json", "main.js"], // symlinked into the vault; add "styles.css" if you ship one
   defaultData: {}, // data.json seed on first provision
-  buildCommand: "npm run build", // run locally by remote unless --no-build
+  buildCommand: "npm run build", // referenced in the "build first" error text
   defaultCommand: ["eval", "code=app.vault.getName()"], // the `run` subcommand default
   readyProbe: {
     // how the launcher confirms the plugin is live; the default is:
@@ -123,9 +122,8 @@ On Linux the runner launches the Obsidian executable itself, on headless hosts
 too:
 
 - The executable path comes from `--obsidian-app`, `appName`, `OBSIDIAN_APP`,
-  `OBSIDIAN_BINARY`, then `/opt/Obsidian/obsidian`. Capture launch uses the same
-  order without loading runner config. Both pass `--disable-dev-shm-usage`
-  for containers with small shared memory mounts. A symlink such as `/usr/bin/obsidian` works. The
+  then `/opt/Obsidian/obsidian`. Capture launch uses the same order without
+  loading runner config. A symlink such as `/usr/bin/obsidian` works. The
   install must keep `resources/` next to the executable, like the `.deb` in
   `/opt/Obsidian` or the extracted tarball. Flatpak and Snap do not work.
 - `obsidianBin` must be the `obsidian-cli` client next to the executable, not
@@ -161,90 +159,32 @@ too:
   relaunches the executable without `--user-data-dir`. The relaunch then finds
   the running instance and hands it the link instead of starting a second app.
 
-### Run remotely on Linux Xvfb
+### Headless Linux (Xvfb / Docker / CI)
 
-From the plugin worktree, use a configured Forge CLI or a local Docker engine.
-The Linux image must already provide `obsidian-xvfb` (a wrapper that runs its
-arguments on Xvfb), Obsidian, its CLI, `obsidian-e2e`, Vitest and any packages
-your config or tests import. Make those packages resolvable from `/work`, for
-example via `/node_modules`. Install media tools in the image for recordings.
-The container runs offline. No local Obsidian installation is needed.
+The runner needs no physical display on Linux, so the same suite runs on a CI
+runner, in a Linux container or on a server. Install Obsidian (the `.deb` or the
+extracted tarball, see above), `xvfb` and `xauth`. When `$DISPLAY` is unset,
+`start` puts Obsidian on a private Xvfb display by itself. To give the whole
+job one display instead, wrap it in `xvfb-run -a`. Start, test and stop inside
+the same wrapper, because the display closes when `xvfb-run` exits:
 
 ```bash
-obsidian-e2e remote test --dry-run
-obsidian-e2e remote test --save-logs -- -t "opens settings"
-obsidian-e2e remote run -- eval 'code=app.vault.getName()'
-obsidian-e2e remote exec --include scripts -- sh scripts/check.sh
-obsidian-e2e remote exec -- 'echo "$OBSIDIAN_E2E_VAULT" > /out/vault.txt'
-obsidian-e2e remote capture --backend docker --out-dir shots -- screenshot demo.png
+xvfb-run -a sh -c '
+  eval "$(pnpm exec obsidian-e2e start --print-env)"
+  pnpm exec vitest run --config vitest.e2e.config.mts; status=$?
+  pnpm exec obsidian-e2e stop
+  exit $status
+'
 ```
 
-By default, `remote` runs `buildCommand` locally before staging. Use
-`--no-build` for existing artifacts. `--dry-run` reads the config and checks
-existing files, then prints the file list and command argv as JSON without
-building, copying files or invoking a backend. The temporary source path and
-generated idempotency key are unique per invocation.
-
-The snapshot includes `manifest.json`, `package.json` if present, the runner
-config, all `pluginArtifacts`, and available `tests/e2e` and
-`vitest.e2e.config.{mts,ts,mjs,js}` files. `test` uses the first matching
-Vitest config in that order. Use `--worktree <dir>` to select the plugin and
-`--config <file>` for another config inside it. Add imported helpers or fixtures
-with repeatable `--include <path>` or optional config fields like these.
-
-```js
-export default {
-  pluginId: "your-plugin",
-  remote: {
-    include: ["tests/helpers"],
-    image: "obsidian-e2e:1",
-    labels: ["linux"],
-    timeout: "10m",
-  },
-};
-```
-
-Use relative paths inside the worktree. Staging rejects traversal and explicit
-symlinks. Directory copies skip symlinks, hidden entries (including `.git` and
-`.env*`), `node_modules` and vaults identified by `.obsidian`. Review the
-snapshot before submitting. Files you include, build outputs and command
-arguments must be safe to share with the backend.
-
-- `--backend auto` prefers executable `forge` (or `OBSIDIAN_E2E_FORGE_BIN`),
-  then `docker` on PATH. Set `OBSIDIAN_E2E_REMOTE_BACKEND` or pass
-  `--backend forge|docker` to select one. A failed submission never retries
-  on the desktop. Image selection uses `--image`, `OBSIDIAN_E2E_FORGE_IMAGE`,
-  `remote.image`, then `obsidian-e2e:1`.
-- Forge always requires `--label linux`. Repeat `--label` or set
-  `remote.labels` to require additional labels. Placement defaults to automatic
-  and uncached. To pin one permanent Linux worker, use
-  `obsidian-e2e remote test --backend forge --host linux-worker`. The host
-  comes from `--host`, `OBSIDIAN_E2E_FORGE_HOST`, then `remote.host`. Its name
-  must be nonempty and cannot start with `-`. A pin prevents automatic fallback
-  to Docker. To allow any permanent worker, use `--permanent-only` with no
-  host set. The two placement options are mutually exclusive. `--project` defaults
-  to the plugin ID. `--idempotency-key` overrides the generated key. The
-  positive timeout comes from `--timeout`, `OBSIDIAN_E2E_FORGE_TIMEOUT`,
-  `remote.timeout`, then `10m`. Forge collects output from `/out`.
-- Docker runs with `--rm --init` to reap child processes and let Xvfb start
-  normally. Networking is disabled and the root filesystem is read-only.
-  The writable locations are temporary `/tmp`, the staged copy at `/work` and
-  the output directory at `/out`. Use a dedicated `--out-dir` (default
-  `.obsidian-e2e-artifacts/remote`). The image user needs write access to
-  the mounts.
-
-Each job uses a short vault root (`/tmp/vaults`) and private profile. The
-runner sets both `HOME` and `XDG_RUNTIME_DIR` to the isolated home and stops
-Obsidian on exit. `run` uses `defaultCommand` when no arguments follow `--`.
-`exec` accepts a single shell string or an executable and literal arguments.
-`capture` connects to the started instance and runs from `/out`, so relative
-screenshot and recording paths land there. On failure, jobs copy
-`.obsidian-e2e-artifacts/` and the app log to `/out` before teardown.
-`--save-logs` keeps the log on success too.
-
-Scripts can import `runRemote` from `obsidian-e2e/runner` and call
-`await runRemote("test", { backend: "docker", args: ["-t", "opens settings"] })`
-to get the backend exit code.
+- Set `OBSIDIAN_APP` for an executable outside `/opt/Obsidian`, and
+  `OBSIDIAN_CLI` (or `OBSIDIAN_BIN`) for the CLI client, for example
+  `OBSIDIAN_CLI=/opt/Obsidian/obsidian-cli`. They apply only when no flag or
+  config field sets the value, so one config works on every machine.
+- Linux launches pass `--disable-dev-shm-usage`, so Chromium uses disk-backed
+  shared memory and Docker's default 64 MB `/dev/shm` is enough.
+- On macOS, automated sessions refuse to open a visible window (see
+  [Automated runs on macOS](#automated-runs-on-macos)).
 
 ### Subcommands
 
@@ -294,9 +234,9 @@ pnpm run stop:e2e-obsidian -- --prune
 Shared flags: `--vault --root --worktree --data --profile-root --obsidian-app
 --obsidian-bin --config` (value) and `--force --json --help` (boolean).
 Per-subcommand extras: `provision` adds `--print-env`; `start` adds `--print-env
---no-launch --skip-version-guard`; `stop` adds `--dry-run --prune`; `run` adds
-`--reload --skip-version-guard` and forwards everything after the first
-non-option token.
+--no-launch --headless-only --allow-gui --skip-version-guard`; `stop` adds
+`--dry-run --prune`; `run` adds `--reload --headless-only --allow-gui
+--skip-version-guard` and forwards everything after the first non-option token.
 
 ### Env contract
 

@@ -682,18 +682,18 @@ describe("CdpClient extensions", () => {
   });
 });
 
-test("uses Linux executable defaults and avoids Docker shared memory", () => {
+test("uses the Linux executable override and disk-backed shared memory", () => {
   const options = {
     vaultPath: "/v",
     platform: "linux" as const,
     xvfb: false,
-    env: { OBSIDIAN_APP: "app", OBSIDIAN_BINARY: "binary" },
+    env: { OBSIDIAN_APP: "app" },
   };
   const profile = resolveCaptureProfile(options);
   expect(captureLaunchCommand(options, profile).file).toBe("app");
-  expect(
-    captureLaunchCommand({ ...options, env: { OBSIDIAN_BINARY: "binary" } }, profile).file,
-  ).toBe("binary");
+  expect(captureLaunchCommand({ ...options, env: {} }, profile).file).toBe(
+    "/opt/Obsidian/obsidian",
+  );
   expect(captureLaunchCommand({ ...options, obsidianApp: "explicit" }, profile).file).toBe(
     "explicit",
   );
