@@ -109,9 +109,12 @@ Drive the UI between them with anything: agent-browser --cdp <port>, the
 obsidian CLI, or 'capture type'.
 
   launch --vault <dir> [--port 9333] [--scale 2] [--root <dir>] [--screen 3840x3200x24]
-         [--allow-gui] [--headless-only] [--obsidian-app <exe>] [--xvfb|--no-xvfb] [--print-env] [-- <extra obsidian args>]
+         [--obsidian-app <exe>] [--xvfb|--no-xvfb] [--allow-gui|--headless-only]
+         [--print-env] [-- <extra obsidian args>]
       Run a dedicated capture instance in the FOREGROUND (supervise it, e.g.
       amp orb service start). Own HOME/profile, CDP port, forced DPR.
+      On macOS, CI and agent sessions need --allow-gui (OBSIDIAN_E2E_ALLOW_GUI=1)
+      because the window is visible and steals focus.
   prepare [--width 1280] [--height 800] [--scale 2] [--theme light|dark] [--font Inter]
           [--hide-secret-warning] [--css <css>]
       Wait for the app, size the window, apply theme/font/CSS, verify.

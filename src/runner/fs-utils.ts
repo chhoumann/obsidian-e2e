@@ -106,12 +106,3 @@ export interface ShellExport {
 export function toShellExports(exports: ShellExport[]): string {
   return exports.map(({ name, value }) => `export ${name}=${shellQuote(value)}`).join("\n");
 }
-
-export async function isExecutableFile(file: string): Promise<boolean> {
-  try {
-    await fs.access(file, fs.constants.X_OK);
-    return (await fs.stat(file)).isFile();
-  } catch {
-    return false;
-  }
-}

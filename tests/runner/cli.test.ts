@@ -462,7 +462,7 @@ test.each(["run", "start"])(
       await runObsidianE2ECli([sub, "--profile-root", cwd, ...args], {
         cwd,
         stdout: () => {},
-        env: { OBSIDIAN_BINARY: "fallback", OBSIDIAN_CLI: "client" },
+        env: { OBSIDIAN_APP: "fallback", OBSIDIAN_CLI: "client" },
         exec: { platform: "linux", socketExists: async () => false },
         ensureObsidianInstance: (options, config) => {
           seen.push(options);

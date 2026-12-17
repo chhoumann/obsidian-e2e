@@ -161,12 +161,8 @@ describe("resolveRunnerConfig android block", () => {
 });
 
 test.each([
-  [
-    { OBSIDIAN_APP: "app", OBSIDIAN_BINARY: "binary", OBSIDIAN_CLI: "cli", OBSIDIAN_BIN: "bin" },
-    "app",
-    "cli",
-  ],
-  [{ OBSIDIAN_BINARY: "binary", OBSIDIAN_BIN: "bin" }, "binary", "bin"],
+  [{ OBSIDIAN_APP: "app", OBSIDIAN_CLI: "cli", OBSIDIAN_BIN: "bin" }, "app", "cli"],
+  [{ OBSIDIAN_BIN: "bin" }, "/opt/Obsidian/obsidian", "bin"],
 ] as const)("Linux executable and CLI defaults from %j", (env, appName, obsidianBin) => {
   const raw = { pluginId: "demo" };
   const runtime = { env, platform: "linux" as const };
