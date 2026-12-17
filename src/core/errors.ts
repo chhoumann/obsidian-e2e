@@ -11,6 +11,15 @@ export function errorHasCode(error: unknown, code: string): boolean {
 
 /** Extract the useful output attached to a rejected child-process command. */
 export function commandErrorMessage(error: unknown): string {
+  if (error instanceof ObsidianCommandError) {
+    if (error.result.stderr.trim()) {
+      return error.result.stderr.trim();
+    }
+    if (error.result.stdout.trim()) {
+      return error.result.stdout.trim();
+    }
+    return error.message;
+  }
   if (isRecord(error)) {
     if (typeof error.stderr === "string" && error.stderr.trim()) {
       return error.stderr.trim();

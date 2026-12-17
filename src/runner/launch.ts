@@ -1,17 +1,24 @@
-import { execFile as execFileCb, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import { promisify } from "node:util";
 
+import {
+  createDispatchState,
+  isNonRecoverableCommandArgv,
+  runRecoverableArgv,
+  type DispatchState,
+} from "../core/dispatch";
+import { WaitForTimeoutError, commandErrorMessage } from "../core/errors";
 import { isolatedProfileArgs, withXvfb } from "../core/launch-command";
-import { commandErrorMessage } from "../core/errors";
+import { executeCommand } from "../core/transport";
+import type { CommandTransport } from "../core/types";
+import { waitForValue } from "../core/wait";
 import { privateHomeEnv } from "../env/resolve-env";
 import { ensureSecureDir } from "./security";
 import type { ReadyProbe } from "./types";
 
-const execFileAsync = promisify(execFileCb);
-
+const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const DEFAULT_READY_TIMEOUT_MS = 30_000;
 const DEFAULT_READY_INTERVAL_MS = 500;
 const READY_PROBE_TIMEOUT_MS = 5_000;
@@ -27,6 +34,7 @@ export interface ExecFileResult {
 export interface ExecFileRunOptions {
   env?: NodeJS.ProcessEnv;
   encoding?: BufferEncoding;
+  recoverable?: boolean;
   timeout?: number;
 }
 
@@ -45,6 +53,14 @@ export type SpawnDetachedFn = (
 
 export interface ObsidianExecDependencies {
   execFile?: ExecFileFn;
+  transport?: CommandTransport;
+  /**
+   * Whether vault-targeted CLI calls use recoverable dispatch (`core/dispatch`).
+   * Defaults to `true` when using the built-in `core/transport` and `false` when
+   * a custom `execFile` or `transport` is injected.
+   */
+  recoverable?: boolean;
+  dispatchState?: DispatchState;
   spawnDetached?: SpawnDetachedFn;
   platform?: NodeJS.Platform;
   socketExists?: (socketPath: string) => Promise<boolean>;
@@ -78,12 +94,13 @@ export interface LaunchTarget {
 }
 
 const defaultExecFile: ExecFileFn = async (file, args, options = {}) => {
-  const { stdout, stderr } = (await execFileAsync(file, [...args], {
-    encoding: "utf8",
+  const result = await executeCommand({
+    argv: [...args],
+    bin: file,
     env: options.env,
-    timeout: options.timeout,
-  })) as { stdout: string; stderr: string };
-  return { stdout, stderr };
+    timeoutMs: options.timeout ?? DEFAULT_COMMAND_TIMEOUT_MS,
+  });
+  return { stdout: result.stdout, stderr: result.stderr };
 };
 
 const defaultSpawnDetached: SpawnDetachedFn = async (file, args, { env, cwd, logPath }) => {
@@ -127,6 +144,34 @@ function resolveExec(deps?: ObsidianExecDependencies): ExecFileFn {
   return deps?.execFile ?? defaultExecFile;
 }
 
+function resolveTransport(deps?: ObsidianExecDependencies): CommandTransport {
+  if (deps?.transport) {
+    return deps.transport;
+  }
+  if (deps?.execFile) {
+    const execFile = deps.execFile;
+    return async (request) => {
+      const { stdout, stderr } = await execFile(request.bin, request.argv, {
+        encoding: "utf8",
+        env: request.env,
+        timeout: request.timeoutMs,
+      });
+      return {
+        argv: request.argv,
+        command: request.bin,
+        exitCode: 0,
+        stderr,
+        stdout,
+      };
+    };
+  }
+  return executeCommand;
+}
+
+function isRecoverableByDefault(deps?: ObsidianExecDependencies): boolean {
+  return !deps?.execFile && !deps?.transport;
+}
+
 function resolveSocketExists(
   deps?: ObsidianExecDependencies,
 ): (socketPath: string) => Promise<boolean> {
@@ -152,18 +197,47 @@ function obsidianEnv(
   return privateHomeEnv(target.obsidianHome, process.env, resolvePlatform(deps));
 }
 
-/** Run the `obsidian` CLI against the isolated HOME, UTF-8 decoded. */
+/** Run the `obsidian` CLI against the isolated HOME via core transport/dispatch with a bounded timeout. */
 export async function execObsidian(
   target: ObsidianExecTarget,
   args: readonly string[],
   deps?: ObsidianExecDependencies,
   execOptions: ExecFileRunOptions = {},
 ): Promise<ExecFileResult> {
-  return resolveExec(deps)(target.obsidianBin, args, {
-    encoding: "utf8",
-    env: obsidianEnv(target, deps),
-    ...execOptions,
+  const transport = resolveTransport(deps);
+  const env = execOptions.env ?? obsidianEnv(target, deps);
+  const timeoutMs = Math.max(1, execOptions.timeout ?? DEFAULT_COMMAND_TIMEOUT_MS);
+
+  const firstArg = args[0];
+  if (firstArg?.startsWith("vault=") && args.length >= 2) {
+    const vault = firstArg.slice("vault=".length);
+    const commandArgv = args.slice(1);
+    const useRecoverable =
+      (execOptions.recoverable ?? deps?.recoverable ?? isRecoverableByDefault(deps)) &&
+      !isNonRecoverableCommandArgv(commandArgv);
+
+    if (useRecoverable) {
+      const result = await runRecoverableArgv(
+        {
+          bin: target.obsidianBin,
+          state: deps?.dispatchState ?? createDispatchState(),
+          transport,
+          vault,
+        },
+        commandArgv,
+        { env, timeoutMs },
+      );
+      return { stdout: result.stdout, stderr: result.stderr };
+    }
+  }
+
+  const result = await transport({
+    argv: [...args],
+    bin: target.obsidianBin,
+    env,
+    timeoutMs,
   });
+  return { stdout: result.stdout, stderr: result.stderr };
 }
 
 export function cliSocketPath(target: { obsidianHome: string }): string {
@@ -267,7 +341,7 @@ export async function isInstanceReady(
       target,
       [`vault=${target.vaultName}`, "vault", "info=path"],
       deps,
-      { timeout: READY_PROBE_TIMEOUT_MS },
+      { recoverable: false, timeout: READY_PROBE_TIMEOUT_MS },
     );
     return path.resolve(stdout.trim()) === path.resolve(target.vaultPath);
   } catch {
@@ -285,37 +359,52 @@ export async function waitForInstanceReady(
   deps?: ObsidianExecDependencies,
 ): Promise<string> {
   const expectedPath = path.resolve(target.vaultPath);
-  const now = resolveNow(deps);
-  const sleep = resolveSleep(deps);
   const timeoutMs = deps?.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
   const intervalMs = deps?.intervalMs ?? DEFAULT_READY_INTERVAL_MS;
-  const deadline = now() + timeoutMs;
   let lastError = "";
 
-  while (now() < deadline) {
-    if (!(await cliSocketExists(target, deps))) {
-      lastError = "waiting for the obsidian-cli socket to appear";
-      await sleep(intervalMs);
-      continue;
-    }
-    try {
-      const { stdout } = await execObsidian(
-        target,
-        [`vault=${target.vaultName}`, "vault", "info=path"],
-        deps,
+  try {
+    return await waitForValue(
+      async ({ remainingMs }) => {
+        if (!(await cliSocketExists(target, deps))) {
+          lastError = "waiting for the obsidian-cli socket to appear";
+          return false;
+        }
+        try {
+          const { stdout } = await execObsidian(
+            target,
+            [`vault=${target.vaultName}`, "vault", "info=path"],
+            deps,
+            {
+              recoverable: false,
+              timeout: Math.max(1, Math.min(READY_PROBE_TIMEOUT_MS, remainingMs)),
+            },
+          );
+          const actualPath = path.resolve(stdout.trim());
+          if (actualPath === expectedPath) return actualPath;
+          lastError = `resolved ${actualPath}, expected ${expectedPath}`;
+          return false;
+        } catch (error) {
+          lastError = commandErrorMessage(error);
+          return false;
+        }
+      },
+      {
+        intervalMs,
+        message: `Obsidian instance readiness for ${target.vaultName}`,
+        now: resolveNow(deps),
+        sleep: resolveSleep(deps),
+        timeoutMs,
+      },
+    );
+  } catch (error) {
+    if (error instanceof WaitForTimeoutError) {
+      throw new Error(
+        `Obsidian instance did not become ready for ${target.vaultName}. Last error: ${lastError}`,
       );
-      const actualPath = path.resolve(stdout.trim());
-      if (actualPath === expectedPath) return actualPath;
-      lastError = `resolved ${actualPath}, expected ${expectedPath}`;
-    } catch (error) {
-      lastError = commandErrorMessage(error);
     }
-    await sleep(intervalMs);
+    throw error;
   }
-
-  throw new Error(
-    `Obsidian instance did not become ready for ${target.vaultName}. Last error: ${lastError}`,
-  );
 }
 
 /**
@@ -331,6 +420,7 @@ export async function reloadPlugin(
     target,
     [`vault=${target.vaultName}`, "plugin:reload", `id=${pluginId}`],
     deps,
+    { timeout: deps?.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS },
   );
 }
 
@@ -365,27 +455,43 @@ async function waitForRenderer(
   failure: string,
   deps?: ObsidianExecDependencies,
 ): Promise<void> {
-  const now = resolveNow(deps);
-  const sleep = resolveSleep(deps);
-  const deadline = now() + (deps?.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS);
+  const timeoutMs = deps?.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
   // A renderer reload takes a few hundred ms, so poll finer than launch readiness.
   const intervalMs = deps?.intervalMs ?? 100;
   const probeArgs = [`vault=${target.vaultName}`, "eval", `code=${condition}`];
   let lastOutput = "";
-  while (now() < deadline) {
-    try {
-      const { stdout } = await execObsidian(target, probeArgs, deps, {
-        timeout: READY_PROBE_TIMEOUT_MS,
-      });
-      // Suffix match: tolerate a CLI that echoes the expression before the result.
-      if (stdout.trim().endsWith("=> true")) return;
-      lastOutput = stdout.trim();
-    } catch (error) {
-      lastOutput = commandErrorMessage(error);
+
+  try {
+    await waitForValue(
+      async ({ remainingMs }) => {
+        try {
+          const { stdout } = await execObsidian(target, probeArgs, deps, {
+            recoverable: false,
+            timeout: Math.max(1, Math.min(READY_PROBE_TIMEOUT_MS, remainingMs)),
+          });
+          // Suffix match: tolerate a CLI that echoes the expression before the result.
+          if (stdout.trim().endsWith("=> true")) return true;
+          lastOutput = stdout.trim();
+          return false;
+        } catch (error) {
+          lastOutput = commandErrorMessage(error);
+          return false;
+        }
+      },
+      {
+        intervalMs,
+        message: `${failure} in ${target.vaultName}`,
+        now: resolveNow(deps),
+        sleep: resolveSleep(deps),
+        timeoutMs,
+      },
+    );
+  } catch (error) {
+    if (error instanceof WaitForTimeoutError) {
+      throw new Error(`${failure} in ${target.vaultName}. Last probe: ${lastOutput}`);
     }
-    await sleep(intervalMs);
+    throw error;
   }
-  throw new Error(`${failure} in ${target.vaultName}. Last probe: ${lastOutput}`);
 }
 
 /**
@@ -402,44 +508,64 @@ export async function trustVaultAndVerifyPlugin(
   readyProbe: ReadyProbe,
   deps?: ObsidianExecDependencies,
 ): Promise<boolean> {
+  const now = resolveNow(deps);
+  const sleep = resolveSleep(deps);
+  const timeoutMs = deps?.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+  const intervalMs = deps?.intervalMs ?? DEFAULT_READY_INTERVAL_MS;
+  const deadline = now() + timeoutMs;
+  const remainingBudget = () => Math.max(0, deadline - now());
+
   const restrictSentAt = Date.now();
   const restrict = await execObsidian(
     target,
     [`vault=${target.vaultName}`, "plugins:restrict", "off"],
     deps,
+    { timeout: Math.max(1, Math.min(DEFAULT_COMMAND_TIMEOUT_MS, remainingBudget())) },
   );
   if (/Reloading/i.test(restrict.stdout)) {
     await waitForRenderer(
       target,
       `performance.timeOrigin > ${restrictSentAt} && app.workspace.layoutReady`,
       "Obsidian did not finish reloading after disabling Restricted Mode",
-      deps,
+      { ...deps, timeoutMs: remainingBudget() },
     );
   }
 
-  const now = resolveNow(deps);
-  const sleep = resolveSleep(deps);
-  const timeoutMs = deps?.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
-  const intervalMs = deps?.intervalMs ?? DEFAULT_READY_INTERVAL_MS;
   const probeArgs =
     readyProbe.kind === "eval"
       ? [`vault=${target.vaultName}`, "eval", `code=${readyProbe.code}`]
       : [`vault=${target.vaultName}`, ...readyProbe.args];
 
-  const deadline = now() + timeoutMs;
   let lastError = "";
-  while (now() < deadline) {
-    try {
-      const { stdout } = await execObsidian(target, probeArgs, deps);
-      if (stdout.includes(readyProbe.match)) return true;
-      lastError = stdout.trim();
-    } catch (error) {
-      lastError = commandErrorMessage(error);
+  try {
+    return await waitForValue(
+      async ({ remainingMs }) => {
+        try {
+          const { stdout } = await execObsidian(target, probeArgs, deps, {
+            timeout: Math.max(1, Math.min(READY_PROBE_TIMEOUT_MS, remainingMs)),
+          });
+          if (stdout.includes(readyProbe.match)) return true;
+          lastError = stdout.trim();
+          return false;
+        } catch (error) {
+          lastError = commandErrorMessage(error);
+          return false;
+        }
+      },
+      {
+        intervalMs,
+        message: `plugin availability in ${target.vaultName}`,
+        now,
+        sleep,
+        timeoutMs: remainingBudget(),
+      },
+    );
+  } catch (error) {
+    if (error instanceof WaitForTimeoutError) {
+      throw new Error(
+        `Plugin did not become available in ${target.vaultName}. Last error: ${lastError}`,
+      );
     }
-    await sleep(intervalMs);
+    throw error;
   }
-
-  throw new Error(
-    `Plugin did not become available in ${target.vaultName}. Last error: ${lastError}`,
-  );
 }

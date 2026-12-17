@@ -1,4 +1,4 @@
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -49,10 +49,12 @@ export interface AcquireVaultRunLockOptions extends SharedVaultLockOptions {
 
 interface HeldVaultRunLock {
   heartbeat: NodeJS.Timeout;
+  heartbeatInFlight: Promise<void> | null;
   lockDir: string;
   metadata: VaultRunLockMetadata;
   metadataPath: string;
   refs: number;
+  released: boolean;
 }
 
 export async function acquireVaultRunLock({
@@ -67,17 +69,18 @@ export async function acquireVaultRunLock({
   const lockDir = path.join(lockRoot, createVaultLockKey(vaultPath));
   const heldLock = heldLocks.get(lockDir);
 
-  if (heldLock) {
+  if (heldLock && !heldLock.released) {
     heldLock.refs += 1;
     return createVaultRunLockHandle(heldLock);
   }
 
   const ownerId = randomUUID();
   const metadataPath = path.join(lockDir, LOCK_METADATA_FILE);
+  const now = Date.now();
   const metadata: VaultRunLockMetadata = {
-    acquiredAt: Date.now(),
+    acquiredAt: now,
     cwd: process.cwd(),
-    heartbeatAt: Date.now(),
+    heartbeatAt: now,
     hostname: os.hostname(),
     ownerId,
     pid: process.pid,
@@ -93,7 +96,12 @@ export async function acquireVaultRunLock({
   while (true) {
     try {
       await mkdir(lockDir);
-      await writeMetadata(metadataPath, metadata);
+      try {
+        await writeMetadataAtomic(metadataPath, metadata);
+      } catch (writeError) {
+        await rm(lockDir, { force: true, recursive: true }).catch(() => {});
+        throw writeError;
+      }
       break;
     } catch (error) {
       if (!isAlreadyExistsError(error)) {
@@ -106,13 +114,25 @@ export async function acquireVaultRunLock({
         vaultPath,
       });
 
-      if (currentLock && !currentLock.isStale) {
+      if (currentLock === null) {
+        // The lock directory vanished between mkdir and inspect; retry mkdir
+        // without blindly removing a newly acquired holder's directory.
+        continue;
+      }
+
+      if (!currentLock.isStale) {
         if (onBusy === "fail") {
           throw new Error(formatBusyLockMessage(vaultPath, currentLock));
         }
       } else {
-        await rm(lockDir, { force: true, recursive: true });
-        continue;
+        const reclaimed = await reclaimStaleLockDir(lockDir, currentLock.metadata, staleMs);
+        if (reclaimed) {
+          continue;
+        }
+        if (onBusy === "fail") {
+          const refreshed = await inspectVaultRunLock({ lockRoot, staleMs, vaultPath });
+          throw new Error(formatBusyLockMessage(vaultPath, refreshed ?? currentLock));
+        }
       }
 
       if (Date.now() - startedAt >= timeoutMs) {
@@ -127,28 +147,48 @@ export async function acquireVaultRunLock({
     }
   }
 
-  const heartbeat = setInterval(() => {
-    metadata.heartbeatAt = Date.now();
-    void writeMetadata(metadataPath, metadata).catch(() => {});
-  }, heartbeatMs);
-  heartbeat.unref();
-
   const nextHeldLock: HeldVaultRunLock = {
-    heartbeat,
+    heartbeat: undefined as unknown as NodeJS.Timeout,
+    heartbeatInFlight: null,
     lockDir,
     metadata,
     metadataPath,
     refs: 1,
+    released: false,
   };
+
+  const heartbeat = setInterval(() => {
+    if (nextHeldLock.released || nextHeldLock.heartbeatInFlight) {
+      return;
+    }
+
+    nextHeldLock.heartbeatInFlight = refreshHeartbeat(nextHeldLock)
+      .catch(() => {})
+      .finally(() => {
+        nextHeldLock.heartbeatInFlight = null;
+      });
+  }, heartbeatMs);
+  heartbeat.unref();
+  nextHeldLock.heartbeat = heartbeat;
 
   heldLocks.set(lockDir, nextHeldLock);
   return createVaultRunLockHandle(nextHeldLock);
 }
 
 export async function clearVaultRunLockMarker(obsidian: ObsidianClient): Promise<void> {
-  await obsidian.dev.eval(`delete window.${APP_LOCK_KEY}; delete app.${APP_LOCK_KEY}; "cleared"`, {
-    allowNonZeroExit: true,
-  });
+  const result = await obsidian.dev.eval<unknown>(
+    `(() => {
+      const hadWindow = typeof window !== "undefined" && ${JSON.stringify(APP_LOCK_KEY)} in window;
+      const hadApp = typeof app !== "undefined" && ${JSON.stringify(APP_LOCK_KEY)} in app;
+      if (hadWindow) { delete window.${APP_LOCK_KEY}; }
+      if (hadApp) { delete app.${APP_LOCK_KEY}; }
+      return hadWindow || hadApp ? "cleared" : "absent";
+    })()`,
+  );
+
+  if (typeof result === "string" && result.startsWith("Error:")) {
+    throw new Error(`Failed to clear vault run lock marker: ${result}`);
+  }
 }
 
 export async function inspectVaultRunLock({
@@ -198,6 +238,8 @@ function buildSetMarkerCode(metadata: VaultRunLockMetadata): string {
 }
 
 function createVaultRunLockHandle(heldLock: HeldVaultRunLock): VaultRunLock {
+  let releasePromise: Promise<void> | undefined;
+
   return {
     get lockDir() {
       return heldLock.lockDir;
@@ -208,49 +250,197 @@ function createVaultRunLockHandle(heldLock: HeldVaultRunLock): VaultRunLock {
     async publishMarker(obsidian: ObsidianClient) {
       await obsidian.dev.eval(buildSetMarkerCode(heldLock.metadata));
     },
-    async release() {
-      if (heldLock.refs > 1) {
-        heldLock.refs -= 1;
-        return;
+    release() {
+      if (!releasePromise) {
+        releasePromise = releaseHeldLockRef(heldLock);
       }
 
-      heldLocks.delete(heldLock.lockDir);
-      clearInterval(heldLock.heartbeat);
-
-      const currentLock = await readLockState(heldLock.lockDir);
-
-      if (currentLock?.ownerId !== heldLock.metadata.ownerId) {
-        return;
-      }
-
-      await rm(heldLock.lockDir, { force: true, recursive: true });
+      return releasePromise;
     },
   };
 }
 
-async function readLockState(lockDir: string): Promise<VaultRunLockMetadata | null> {
+async function releaseHeldLockRef(heldLock: HeldVaultRunLock): Promise<void> {
+  if (heldLock.released) {
+    return;
+  }
+
+  heldLock.refs -= 1;
+
+  if (heldLock.refs > 0) {
+    return;
+  }
+
+  heldLock.released = true;
+  clearInterval(heldLock.heartbeat);
+
+  if (heldLocks.get(heldLock.lockDir) === heldLock) {
+    heldLocks.delete(heldLock.lockDir);
+  }
+
+  if (heldLock.heartbeatInFlight) {
+    await heldLock.heartbeatInFlight.catch(() => {});
+  }
+
+  const currentLock = await readLockMetadataStrict(heldLock.lockDir);
+
+  if (!currentLock || currentLock.ownerId !== heldLock.metadata.ownerId) {
+    return;
+  }
+
+  // Move the lock directory aside atomically before removing it so we can
+  // re-verify ownership on the moved directory and never unlink a replacement
+  // lock acquired by another holder in the meantime.
+  const releasingDir = path.join(
+    path.dirname(heldLock.lockDir),
+    `.releasing-${path.basename(heldLock.lockDir)}-${process.pid}-${randomUUID()}`,
+  );
+
+  try {
+    await rename(heldLock.lockDir, releasingDir);
+  } catch (error) {
+    if (errorHasCode(error, "ENOENT")) {
+      return;
+    }
+
+    throw error;
+  }
+
+  const movedLock = await readLockMetadataStrict(releasingDir);
+
+  if (movedLock && movedLock.ownerId !== heldLock.metadata.ownerId) {
+    await rename(releasingDir, heldLock.lockDir).catch(() => {});
+    return;
+  }
+
+  await rm(releasingDir, { force: true, recursive: true });
+}
+
+async function refreshHeartbeat(heldLock: HeldVaultRunLock): Promise<void> {
+  if (heldLock.released) {
+    return;
+  }
+
+  const currentLock = await readLockMetadataStrict(heldLock.lockDir);
+
+  if (!currentLock || currentLock.ownerId !== heldLock.metadata.ownerId) {
+    clearInterval(heldLock.heartbeat);
+    return;
+  }
+
+  if (heldLock.released) {
+    return;
+  }
+
+  heldLock.metadata.heartbeatAt = Date.now();
+  await writeMetadataAtomic(heldLock.metadataPath, heldLock.metadata);
+}
+
+/**
+ * Reclaim a stale lock directory via atomic rename before removal. Only one
+ * contender can win the rename; losers see ENOENT and retry mkdir without ever
+ * deleting the winner's fresh lock. If a live holder replaced or refreshed the
+ * lock between inspect and rename, the directory is restored untouched.
+ */
+async function reclaimStaleLockDir(
+  lockDir: string,
+  expectedStale: VaultRunLockMetadata,
+  staleMs: number,
+): Promise<boolean> {
+  const reclaimDir = path.join(
+    path.dirname(lockDir),
+    `.stale-${path.basename(lockDir)}-${process.pid}-${randomUUID()}`,
+  );
+
+  try {
+    await rename(lockDir, reclaimDir);
+  } catch (error) {
+    if (errorHasCode(error, "ENOENT")) {
+      return true;
+    }
+
+    throw error;
+  }
+
+  const actual = await readLockState(reclaimDir);
+  const stillStale =
+    actual === null ||
+    isLockStale(actual, staleMs) ||
+    (expectedStale.ownerId !== "" &&
+      actual.ownerId === expectedStale.ownerId &&
+      actual.heartbeatAt === expectedStale.heartbeatAt);
+
+  if (stillStale) {
+    await rm(reclaimDir, { force: true, recursive: true });
+    return true;
+  }
+
+  try {
+    await rename(reclaimDir, lockDir);
+  } catch (error) {
+    if (errorHasCode(error, "EEXIST") || errorHasCode(error, "ENOTEMPTY")) {
+      await rm(reclaimDir, { force: true, recursive: true }).catch(() => {});
+    }
+  }
+
+  return false;
+}
+
+async function readLockMetadataStrict(lockDir: string): Promise<VaultRunLockMetadata | null> {
   const metadataPath = path.join(lockDir, LOCK_METADATA_FILE);
 
   try {
-    return JSON.parse(await readFile(metadataPath, "utf8")) as VaultRunLockMetadata;
+    const parsed: unknown = JSON.parse(await readFile(metadataPath, "utf8"));
+    return isValidLockMetadata(parsed) ? parsed : null;
   } catch {
-    try {
-      const directoryStat = await stat(lockDir);
-      return {
-        acquiredAt: directoryStat.mtimeMs,
-        cwd: "",
-        heartbeatAt: directoryStat.mtimeMs,
-        hostname: "",
-        ownerId: "",
-        pid: 0,
-        staleMs: DEFAULT_STALE_MS,
-        vaultName: "",
-        vaultPath: "",
-      };
-    } catch {
-      return null;
-    }
+    return null;
   }
+}
+
+async function readLockState(lockDir: string): Promise<VaultRunLockMetadata | null> {
+  const parsed = await readLockMetadataStrict(lockDir);
+
+  if (parsed) {
+    return parsed;
+  }
+
+  try {
+    const directoryStat = await stat(lockDir);
+    return {
+      acquiredAt: directoryStat.mtimeMs,
+      cwd: "",
+      heartbeatAt: directoryStat.mtimeMs,
+      hostname: "",
+      ownerId: "",
+      pid: 0,
+      staleMs: DEFAULT_STALE_MS,
+      vaultName: "",
+      vaultPath: "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorHasCode(error: unknown, code: string): boolean {
+  return isRecord(error) && error.code === code;
+}
+
+async function sleep(durationMs: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, durationMs));
+}
+
+function isValidLockMetadata(value: unknown): value is VaultRunLockMetadata {
+  return (
+    isRecord(value) &&
+    typeof value.ownerId === "string" &&
+    typeof value.heartbeatAt === "number" &&
+    Number.isFinite(value.heartbeatAt)
+  );
 }
 
 function formatBusyLockMessage(vaultPath: string, state: VaultRunLockState): string {
@@ -263,17 +453,27 @@ function formatBusyLockMessage(vaultPath: string, state: VaultRunLockState): str
 }
 
 function isAlreadyExistsError(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "EEXIST";
+  return errorHasCode(error, "EEXIST");
 }
 
 function isLockStale(metadata: VaultRunLockMetadata, staleMs: number): boolean {
   return Date.now() - metadata.heartbeatAt > staleMs;
 }
 
-async function sleep(durationMs: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, durationMs));
-}
+async function writeMetadataAtomic(
+  metadataPath: string,
+  metadata: VaultRunLockMetadata,
+): Promise<void> {
+  const tempPath = path.join(
+    path.dirname(metadataPath),
+    `.${LOCK_METADATA_FILE}.${process.pid}.${randomUUID()}.tmp`,
+  );
 
-async function writeMetadata(metadataPath: string, metadata: VaultRunLockMetadata): Promise<void> {
-  await writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
+  try {
+    await writeFile(tempPath, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
+    await rename(tempPath, metadataPath);
+  } catch (error) {
+    await rm(tempPath, { force: true }).catch(() => {});
+    throw error;
+  }
 }

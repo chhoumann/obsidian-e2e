@@ -5,9 +5,11 @@ import { captureFailureArtifacts } from "../artifacts/failure-artifacts";
 import type { ObsidianClient, PluginHandle, VaultApi } from "../core/types";
 import { createSandboxApi } from "../vault/sandbox";
 import { createVaultApi } from "../vault/vault";
-import { DEFAULT_SANDBOX_ROOT } from "./base-fixtures";
+import { TeardownStack } from "./teardown-stack";
 import { acquireVaultRunLock, clearVaultRunLockMarker, type VaultRunLock } from "./vault-lock";
 import type { CreateObsidianTestOptions, PluginSessionOptions, TestContext } from "./types";
+
+export const DEFAULT_SANDBOX_ROOT = "__obsidian_e2e__";
 
 interface CreateInternalTestContextOptions extends CreateObsidianTestOptions {
   beforeSandbox?: (obsidian: ObsidianClient) => Promise<void> | void;
@@ -34,12 +36,39 @@ export async function withVaultSandbox<TResult>(
   run: (context: TestContext) => Promise<TResult> | TResult,
 ): Promise<TResult> {
   const context = await createInternalTestContext(options);
+  let runFailure: { error: unknown } | undefined;
+  let result: TResult | undefined;
 
   try {
-    return await run(context);
-  } finally {
-    await context.cleanup();
+    result = await run(context);
+  } catch (error) {
+    runFailure = { error };
   }
+
+  let cleanupFailure: { error: unknown } | undefined;
+
+  try {
+    await context.cleanup();
+  } catch (error) {
+    cleanupFailure = { error };
+  }
+
+  if (runFailure && cleanupFailure) {
+    throw new AggregateError(
+      [runFailure.error, cleanupFailure.error],
+      "Sandbox execution and cleanup both failed.",
+    );
+  }
+
+  if (runFailure) {
+    throw runFailure.error;
+  }
+
+  if (cleanupFailure) {
+    throw cleanupFailure.error;
+  }
+
+  return result as TResult;
 }
 
 export async function createInternalTestContext(
@@ -47,30 +76,52 @@ export async function createInternalTestContext(
 ): Promise<TestContext> {
   const obsidian = createObsidianClient(options);
   const trackedPlugins = new Map<string, TrackedPluginSession>();
-  let sandbox: Awaited<ReturnType<typeof createSandboxApi>> | null = null;
+  const teardown = new TeardownStack();
   const vaultLock = options.vaultLock ?? (await maybeAcquireVaultLock(options, obsidian));
   const ownsVaultLock = options.vaultLock === undefined && vaultLock !== null;
   const vaultFactory =
     options.createVault ?? ((client: ObsidianClient) => createVaultApi({ obsidian: client }));
   let disposed = false;
 
+  // Register teardown in acquisition order so LIFO draining runs:
+  // 1. tracked plugin disables (added when plugins are acquired)
+  // 2. sandbox deletion (added after sandbox creation)
+  // 3. file snapshot restores (after plugins disable so onunload cannot clobber data.json)
+  // 4. clear in-app ownership marker (while vault lock is still held)
+  // 5. release vault lock (last)
+  // See https://github.com/chhoumann/obsidian-e2e/issues/19.
+  if (ownsVaultLock) {
+    teardown.add(() => vaultLock.release(), { label: "release vault lock" });
+  }
+
   try {
     await obsidian.verify();
 
     if (vaultLock) {
       await vaultLock.publishMarker(obsidian);
+      // A failed marker clear is recorded (failing the suite) rather than
+      // swallowed: if the eval path dies here, Obsidian retains stale
+      // ownership metadata and the run must not look clean.
+      teardown.add(() => clearVaultRunLockMarker(obsidian), {
+        label: "clear vault run lock marker",
+      });
     }
+
+    teardown.add(() => getClientInternals(obsidian).restoreAll(), {
+      label: "restore snapshotted files",
+    });
 
     await obsidian.dev.resetDiagnostics().catch(() => {});
 
     await options.beforeSandbox?.(obsidian);
 
     const vault = await vaultFactory(obsidian);
-    sandbox = await createSandboxApi({
+    const sandbox = await createSandboxApi({
       obsidian,
       sandboxRoot: options.sandboxRoot ?? DEFAULT_SANDBOX_ROOT,
       testName: options.testName ?? "test",
     });
+    teardown.add(() => sandbox.cleanup(), { label: "delete sandbox" });
 
     const captureArtifacts = async (task: FailureArtifactTask) =>
       captureFailureArtifacts(task, obsidian, {
@@ -84,55 +135,25 @@ export async function createInternalTestContext(
       }
 
       disposed = true;
-      const cleanupErrors: unknown[] = [];
+      let captureFailure: { error: unknown } | undefined;
 
-      try {
-        if (cleanupOptions.failedTask && options.captureOnFailure) {
-          await captureArtifacts(cleanupOptions.failedTask);
-        }
-      } finally {
+      if (cleanupOptions.failedTask && options.captureOnFailure) {
         try {
-          await getClientInternals(obsidian).restoreAll();
-        } finally {
-          for (const session of [...trackedPlugins.values()].reverse()) {
-            if (session.disableOnCleanup) {
-              await recordCleanupError(cleanupErrors, async () =>
-                session.plugin.disable({ filter: session.filter }),
-              );
-            }
-          }
-
-          // Teardown order (https://github.com/chhoumann/obsidian-e2e/issues/19):
-          // finish deleting sandbox content while the vault is still exclusively
-          // held, then clear the in-app ownership marker, and only then release
-          // the lock - a waiting run must never acquire the vault mid-cleanup.
-          await recordCleanupError(cleanupErrors, async () => sandbox!.cleanup());
-
-          if (vaultLock) {
-            // A failed marker clear is recorded (failing the suite) rather than
-            // swallowed: if the eval path dies here, Obsidian retains stale
-            // ownership metadata and the run must not look clean.
-            await recordCleanupError(cleanupErrors, async () => clearVaultRunLockMarker(obsidian));
-          }
-
-          if (ownsVaultLock) {
-            await recordCleanupError(cleanupErrors, async () => vaultLock.release());
-          }
+          await captureArtifacts(cleanupOptions.failedTask);
+        } catch (error) {
+          captureFailure = { error };
         }
       }
 
-      if (cleanupErrors.length === 1) {
-        throw cleanupErrors[0];
-      }
-
-      if (cleanupErrors.length > 1) {
-        throw new AggregateError(cleanupErrors, "One or more test cleanup steps failed.");
-      }
+      await teardown.run({
+        aggregateMessage: "One or more test cleanup steps failed.",
+        priorError: captureFailure,
+      });
     };
 
     return {
       obsidian,
-      sandbox: sandbox!,
+      sandbox,
       vault,
       captureFailureArtifacts: captureArtifacts,
       cleanup,
@@ -140,25 +161,42 @@ export async function createInternalTestContext(
         const existing = trackedPlugins.get(id);
 
         if (existing) {
+          if (sessionOptions.seedData !== undefined) {
+            await existing.plugin.data().write(sessionOptions.seedData);
+            await existing.plugin.reload();
+          }
+
           return existing.plugin;
         }
 
         const plugin = obsidian.plugin(id);
         const wasEnabled = await plugin.isEnabled();
 
-        if (!wasEnabled) {
-          await plugin.enable({ filter: sessionOptions.filter });
-        }
-
+        // Seed plugin data BEFORE loading the plugin (or reload cleanly when
+        // already enabled) so the running plugin instance actually reads the
+        // seeded settings when the test starts.
         if (sessionOptions.seedData !== undefined) {
           await plugin.data().write(sessionOptions.seedData);
         }
 
+        if (!wasEnabled) {
+          await plugin.enable({ filter: sessionOptions.filter });
+        } else if (sessionOptions.seedData !== undefined) {
+          await plugin.reload();
+        }
+
+        const disableOnCleanup = !wasEnabled && !options.keepPluginsEnabled;
         trackedPlugins.set(id, {
-          disableOnCleanup: !wasEnabled && !options.keepPluginsEnabled,
+          disableOnCleanup,
           filter: sessionOptions.filter,
           plugin,
         });
+
+        if (disableOnCleanup) {
+          teardown.add(() => plugin.disable({ filter: sessionOptions.filter }), {
+            label: `disable plugin "${id}"`,
+          });
+        }
 
         return plugin;
       },
@@ -167,39 +205,13 @@ export async function createInternalTestContext(
       },
     };
   } catch (error) {
-    try {
-      if (sandbox) {
-        await sandbox.cleanup();
-      }
-    } finally {
-      if (vaultLock) {
-        try {
-          await clearVaultRunLockMarker(obsidian);
-        } catch (markerError) {
-          console.warn(
-            "Failed to clear the vault run lock marker during setup cleanup",
-            markerError,
-          );
-        }
-      }
-
-      if (ownsVaultLock) {
-        await vaultLock.release();
-      }
-    }
+    disposed = true;
+    await teardown.run({
+      aggregateMessage: "Test context setup and cleanup both failed.",
+      priorError: { error },
+    });
 
     throw error;
-  }
-}
-
-async function recordCleanupError(
-  cleanupErrors: unknown[],
-  run: () => Promise<void>,
-): Promise<void> {
-  try {
-    await run();
-  } catch (error) {
-    cleanupErrors.push(error);
   }
 }
 

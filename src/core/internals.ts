@@ -37,12 +37,25 @@ export function createRestoreManager(
   return {
     async restoreAll() {
       const entries = [...snapshots.entries()].reverse();
-
-      for (const [filePath, snapshot] of entries) {
-        await restoreSnapshot(filePath, snapshot);
-      }
+      const errors: unknown[] = [];
 
       snapshots.clear();
+
+      for (const [filePath, snapshot] of entries) {
+        try {
+          await restoreSnapshot(filePath, snapshot);
+        } catch (error) {
+          errors.push(error);
+        }
+      }
+
+      if (errors.length === 1) {
+        throw errors[0];
+      }
+
+      if (errors.length > 1) {
+        throw new AggregateError(errors, "One or more file snapshot restores failed.");
+      }
     },
     async restoreFile(filePath: string) {
       const snapshot = snapshots.get(filePath);

@@ -20,6 +20,7 @@ import type {
 } from "../core/types";
 import { verifyVaultPath } from "../env/resolve-env";
 import { captureOnTestFailure } from "./failure-artifacts";
+import { TeardownStack } from "./teardown-stack";
 import { createInternalTestContext } from "./test-context";
 import type { CreateObsidianTestOptions, TestContext } from "./types";
 
@@ -97,7 +98,9 @@ export function createPluginHarness(
     beforeAll(() => session.setup(), setupTimeoutMs);
 
     beforeEach((ctx: VitestTestContext) => {
-      captureOnTestFailure(ctx, () => session.captureFailure(ctx.task));
+      if (options.captureOnFailure) {
+        captureOnTestFailure(ctx, () => session.captureFailure(ctx.task));
+      }
     });
 
     beforeEach(() => session.resetDiagnostics());
@@ -144,6 +147,7 @@ export function createPluginHarnessSession(
   let context: TestContext | undefined;
   let plugin: PluginHandle | undefined;
   let ready = false;
+  let teardownStack = new TeardownStack();
 
   async function runPreflight(obsidian: ObsidianClient): Promise<void> {
     const vaultPath = await obsidian.vaultPath();
@@ -216,40 +220,63 @@ export function createPluginHarnessSession(
     },
     restoreData: restorePluginData,
     async setup(): Promise<void> {
-      context = await createInternalTestContext({
-        ...testOptions,
-        beforeSandbox: needsPreflight ? runPreflight : undefined,
-        keepPluginsEnabled: true,
-        sharedVaultLock: testOptions.sharedVaultLock ?? {
-          onBusy: "wait",
-          timeoutMs: DEFAULT_LOCK_TIMEOUT_MS,
-        },
-        testName,
-      });
+      teardownStack = new TeardownStack();
 
-      plugin = await context.plugin(pluginId, { filter: pluginFilter });
+      try {
+        const nextContext = await createInternalTestContext({
+          ...testOptions,
+          beforeSandbox: needsPreflight ? runPreflight : undefined,
+          keepPluginsEnabled: true,
+          sharedVaultLock: testOptions.sharedVaultLock ?? {
+            onBusy: "wait",
+            timeoutMs: DEFAULT_LOCK_TIMEOUT_MS,
+          },
+          testName,
+        });
+        context = nextContext;
+        teardownStack.add(() => nextContext.cleanup(), {
+          label: "clean up harness context",
+          onError: (error) => {
+            console.warn(
+              `Plugin "${pluginId}" harness teardown failed during clean up harness context`,
+              error,
+            );
+          },
+        });
 
-      await plugin.reload({
-        readyOptions: readyWaitOptions,
-        waitUntilReady: true,
-      });
+        plugin = await nextContext.plugin(pluginId, { filter: pluginFilter });
+        teardownStack.add(() => restorePluginData(), {
+          label: "restore plugin data",
+          onError: (error) => {
+            console.warn(
+              `Plugin "${pluginId}" harness teardown failed during restore plugin data`,
+              error,
+            );
+          },
+        });
 
-      ready = true;
+        await plugin.reload({
+          readyOptions: readyWaitOptions,
+          waitUntilReady: true,
+        });
+
+        ready = true;
+      } catch (error) {
+        ready = false;
+        await teardownStack.run({
+          aggregateMessage: `Plugin "${pluginId}" harness setup and cleanup both failed.`,
+          priorError: { error },
+        });
+        throw error;
+      }
     },
     async teardown(): Promise<void> {
-      const errors: unknown[] = [];
-
-      await runTeardown(pluginId, "restore plugin data", errors, restorePluginData);
-      await runTeardown(pluginId, "clean up harness context", errors, () => context?.cleanup());
-
-      ready = false;
-
-      if (errors.length === 1) {
-        throw errors[0];
-      }
-
-      if (errors.length > 1) {
-        throw new AggregateError(errors, `Plugin "${pluginId}" harness teardown failed.`);
+      try {
+        await teardownStack.run({
+          aggregateMessage: `Plugin "${pluginId}" harness teardown failed.`,
+        });
+      } finally {
+        ready = false;
       }
     },
   };
@@ -299,19 +326,5 @@ async function assertPluginArtifactSymlinks({
         ].join(" "),
       );
     }
-  }
-}
-
-async function runTeardown(
-  pluginId: string,
-  label: string,
-  errors: unknown[],
-  step: () => unknown,
-): Promise<void> {
-  try {
-    await step();
-  } catch (error) {
-    errors.push(error);
-    console.warn(`Plugin "${pluginId}" harness teardown failed during ${label}`, error);
   }
 }

@@ -80,6 +80,54 @@ const MAX_DISPATCH_SENDS = 8;
 
 const PAYLOAD_PREFIX = "payload=";
 
+/**
+ * CLI verbs whose success destroys or replaces the renderer context (the only
+ * handlers that call `window.location.reload()` / `app.relaunch()`). Their
+ * replies race their own effect by design, and the dispatch registry dies with
+ * the context, so they always use the direct single-shot path.
+ */
+const NON_RECOVERABLE_COMMANDS = new Set(["dev:mobile", "plugins:restrict", "reload", "restart"]);
+
+/**
+ * The generic `command` verb reaches any palette command by id, including the
+ * built-ins that destroy the renderer context. Plugin commands with reload
+ * side effects cannot be enumerated here - route those through
+ * `recoverable: false` explicitly.
+ */
+const NON_RECOVERABLE_COMMAND_IDS = new Set(["app:reload", "app:quit"]);
+
+export function isNonRecoverableCommand(
+  command: string,
+  args: Record<string, ObsidianArg> = {},
+): boolean {
+  if (NON_RECOVERABLE_COMMANDS.has(command)) {
+    return true;
+  }
+
+  return (
+    command === "command" && typeof args.id === "string" && NON_RECOVERABLE_COMMAND_IDS.has(args.id)
+  );
+}
+
+export function isNonRecoverableCommandArgv(commandArgv: readonly string[]): boolean {
+  const [command, ...tokens] = commandArgv;
+  if (!command) {
+    return true;
+  }
+
+  if (NON_RECOVERABLE_COMMANDS.has(command)) {
+    return true;
+  }
+
+  if (command !== "command") {
+    return false;
+  }
+
+  return tokens.some(
+    (token) => token.startsWith("id=") && NON_RECOVERABLE_COMMAND_IDS.has(token.slice(3)),
+  );
+}
+
 export interface DispatchState {
   installId: string | null;
   installPromise: Promise<string | null> | null;
@@ -205,8 +253,24 @@ export function buildDispatchPayload(
   ttlMs: number,
   graceMs: number,
 ): string {
+  return buildDispatchArgvPayload(
+    installId,
+    nonce,
+    [command, ...buildArgTokens(args)],
+    ttlMs,
+    graceMs,
+  );
+}
+
+export function buildDispatchArgvPayload(
+  installId: string,
+  nonce: string,
+  commandArgv: readonly string[],
+  ttlMs: number,
+  graceMs: number,
+): string {
   return JSON.stringify({
-    argv: [command, ...buildArgTokens(args)],
+    argv: [...commandArgv],
     installId,
     nonce,
     ttlMs,
@@ -307,9 +371,18 @@ export async function runRecoverableExec(
   args: Record<string, ObsidianArg>,
   execOptions: ExecOptions,
 ): Promise<ExecResult> {
+  return runRecoverableArgv(ctx, [command, ...buildArgTokens(args)], execOptions);
+}
+
+export async function runRecoverableArgv(
+  ctx: DispatchContext,
+  commandArgv: readonly string[],
+  execOptions: ExecOptions,
+): Promise<ExecResult> {
   const timeoutMs = execOptions.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
-  const directArgv = buildCommandArgv(ctx.vault, command, args);
+  const command = commandArgv[0] ?? "";
+  const directArgv = [`vault=${ctx.vault}`, ...commandArgv];
   const remaining = () => deadline - Date.now();
   const budget = (ms: number) => Math.max(1, Math.min(ms, remaining()));
 
@@ -477,11 +550,10 @@ export async function runRecoverableExec(
         );
       }
       sends += 1;
-      const payload = buildDispatchPayload(
+      const payload = buildDispatchArgvPayload(
         installId,
         nonce,
-        command,
-        args,
+        commandArgv,
         entryTtl(),
         entryGrace(),
       );

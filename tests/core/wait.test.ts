@@ -24,4 +24,52 @@ describe("waitForValue", () => {
       }),
     ).rejects.toBeInstanceOf(WaitForTimeoutError);
   });
+
+  test("passes remaining budget to each attempt and clamps sleep to the deadline", async () => {
+    let clock = 100;
+    const seenRemaining: number[] = [];
+    const sleeps: number[] = [];
+
+    await expect(
+      waitForValue(
+        ({ remainingMs }) => {
+          seenRemaining.push(remainingMs);
+          clock += 350;
+          return false;
+        },
+        {
+          intervalMs: 500,
+          now: () => clock,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            clock += ms;
+          },
+          timeoutMs: 1_000,
+        },
+      ),
+    ).rejects.toBeInstanceOf(WaitForTimeoutError);
+
+    expect(seenRemaining).toEqual([1_000, 150]);
+    expect(sleeps).toEqual([500]);
+  });
+
+  test("propagates errors immediately when catchErrors is false", async () => {
+    let attempts = 0;
+
+    await expect(
+      waitForValue(
+        () => {
+          attempts += 1;
+          throw new Error("fatal probe failure");
+        },
+        {
+          catchErrors: false,
+          intervalMs: 10,
+          timeoutMs: 1_000,
+        },
+      ),
+    ).rejects.toThrow("fatal probe failure");
+
+    expect(attempts).toBe(1);
+  });
 });

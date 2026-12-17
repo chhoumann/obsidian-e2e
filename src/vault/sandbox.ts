@@ -10,6 +10,7 @@ import type {
 } from "../core/types";
 import { sanitizePathSegment } from "../core/path-slug";
 import { createNoteDocument, parseNoteDocument } from "../note/document";
+import { resolveVaultPath } from "./paths";
 import { createVaultApi } from "./vault";
 
 interface CreateSandboxApiOptions {
@@ -23,7 +24,8 @@ export async function createSandboxApi(options: CreateSandboxApiOptions): Promis
     options.sandboxRoot,
     `${sanitizePathSegment(options.testName)}-${randomUUID().slice(0, 8)}`,
   );
-  const sandboxPath = (...segments: string[]) => pathPosix.join(root, ...segments);
+  const sandboxPath = (...segments: string[]) =>
+    resolveVaultPath(root, segments.length > 0 ? pathPosix.join(...segments) : "");
   const vault = createVaultApi({
     obsidian: options.obsidian,
     root,

@@ -1,3 +1,4 @@
+import { createDispatchState } from "../core/dispatch";
 import type { ObsidianExecDependencies } from "./launch";
 import {
   isInstanceReady as realIsInstanceReady,
@@ -90,7 +91,10 @@ export async function ensureObsidianInstance(
   const stampInstanceMarkerAppVersion =
     deps.stampInstanceMarkerAppVersion ?? realStampInstanceMarkerAppVersion;
   const log = deps.log ?? (() => {});
-  const exec = deps.exec;
+  const exec: ObsidianExecDependencies = {
+    ...deps.exec,
+    dispatchState: deps.exec?.dispatchState ?? createDispatchState(),
+  };
 
   // Read the marker BEFORE prepare rewrites it: prepare preserves the recorded
   // launch-time appVersion, but reading it up front keeps the reuse guard's

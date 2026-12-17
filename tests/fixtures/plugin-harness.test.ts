@@ -275,6 +275,15 @@ describe("createPluginHarness runner binding", () => {
     expect(bundled).toMatch(/import\s*\{\s*expect\s*\}\s*from\s*"vitest"/u);
     expect(bundled).not.toMatch(/vite-plus/u);
   });
+
+  it('declares matchers as side-effectful in package.json so import "obsidian-e2e/matchers" is not tree-shaken', () => {
+    const pkg = JSON.parse(readFileSync(path.join(repoRoot, "package.json"), "utf8")) as {
+      sideEffects?: boolean | string[];
+    };
+
+    expect(Array.isArray(pkg.sideEffects)).toBe(true);
+    expect(pkg.sideEffects).toContain("./dist/matchers.mjs");
+  });
 });
 
 describe("createPluginHarnessSession", () => {
@@ -387,6 +396,18 @@ describe("createPluginHarnessSession", () => {
     expect(fixture.events).toContain("eval:marker");
     expect(fixture.events).not.toContain("plugin:reload");
     await expect(fs.readdir(fixture.lockRoot)).resolves.toHaveLength(0);
+  });
+
+  it("releases context and vault lock if plugin reload fails during setup", async () => {
+    const fixture = await createHarnessFixture();
+    fixture.setEnabled(false);
+    fixture.refuseEnable();
+
+    const session = createPluginHarnessSession(baseOptions(fixture), "setup-reload-fails");
+
+    await expect(session.setup()).rejects.toThrow(/Failed to enable/);
+    await expect(fs.readdir(fixture.lockRoot)).resolves.toHaveLength(0);
+    expect(() => session.getContext()).toThrow(/not initialized/u);
   });
 });
 

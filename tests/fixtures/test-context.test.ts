@@ -1,9 +1,10 @@
-import { existsSync, promises as fs, readdirSync } from "node:fs";
+import { existsSync, promises as fs, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 import { afterEach, describe, expect, test } from "vite-plus/test";
 
 import { createTestContext, withVaultSandbox } from "../../src";
+import { getClientInternals } from "../../src/core/internals";
 import { createExecResult, frameEvalPayload } from "../helpers/create-exec-result";
 import type { CommandTransport } from "../../src/core/types";
 import {
@@ -169,6 +170,118 @@ describe("test context", () => {
 
     expect(evalCodes.some((code) => code.includes("delete window.__obsidianE2ELock"))).toBe(false);
   });
+
+  test("writes seedPluginData BEFORE enabling a disabled plugin", async () => {
+    const vaultRoot = await createVaultRoot("obsidian-e2e-context-seed-before-enable-");
+    const pluginDataPath = path.join(vaultRoot, ".obsidian", "plugins", "quickadd", "data.json");
+    await fs.mkdir(path.dirname(pluginDataPath), { recursive: true });
+    await fs.writeFile(pluginDataPath, `${JSON.stringify({ count: 1 }, null, 2)}\n`, "utf8");
+
+    let dataAtEnable: string | undefined;
+    const context = await createTestContext({
+      testName: "Seed before enable",
+      transport: createTransport(vaultRoot, [], {
+        onPluginEnable() {
+          dataAtEnable = readFileSync(pluginDataPath, "utf8");
+        },
+      }),
+      vault: "dev",
+    });
+
+    await context.plugin("quickadd", {
+      filter: "community",
+      seedData: { count: 42 },
+    });
+
+    expect(dataAtEnable).toContain('"count": 42');
+    await context.cleanup();
+    await expect(fs.readFile(pluginDataPath, "utf8")).resolves.toContain('"count": 1');
+  });
+
+  test("writes seedPluginData and reloads an already-enabled plugin so seeded settings take effect", async () => {
+    const vaultRoot = await createVaultRoot("obsidian-e2e-context-seed-reload-");
+    const pluginDataPath = path.join(vaultRoot, ".obsidian", "plugins", "quickadd", "data.json");
+    await fs.mkdir(path.dirname(pluginDataPath), { recursive: true });
+    await fs.writeFile(pluginDataPath, `${JSON.stringify({ count: 1 }, null, 2)}\n`, "utf8");
+
+    const transportCalls: string[][] = [];
+    let dataAtReload: string | undefined;
+    const context = await createTestContext({
+      testName: "Seed already enabled",
+      transport: createTransport(vaultRoot, transportCalls, {
+        initiallyEnabled: true,
+        onPluginReload() {
+          dataAtReload = readFileSync(pluginDataPath, "utf8");
+        },
+      }),
+      vault: "dev",
+    });
+
+    await context.plugin("quickadd", {
+      seedData: { count: 99 },
+    });
+
+    expect(dataAtReload).toContain('"count": 99');
+    expect(transportCalls).toContainEqual(["vault=dev", "plugin:reload", "id=quickadd"]);
+    expect(transportCalls).not.toContainEqual(["vault=dev", "plugin:enable", "id=quickadd"]);
+
+    await context.cleanup();
+    await expect(fs.readFile(pluginDataPath, "utf8")).resolves.toContain('"count": 1');
+  });
+
+  test("cleanup aggregates restoreAll failure with other teardown failures and still releases the lock", async () => {
+    const vaultRoot = await createVaultRoot("obsidian-e2e-context-restore-fail-");
+    const lockRoot = await createVaultRoot("obsidian-e2e-context-restore-lock-");
+
+    const context = await createTestContext({
+      sharedVaultLock: { lockRoot },
+      testName: "RestoreAll failure",
+      transport: createTransport(vaultRoot, [], { failDisable: true }),
+      vault: "dev",
+    });
+
+    await context.plugin("quickadd", { filter: "community" });
+    await context.sandbox.write("inside.md", "inside");
+    const sandboxRoot = context.sandbox.root;
+
+    // Force restoreAll() to throw alongside plugin.disable().
+    const internals = getClientInternals(context.obsidian);
+    internals.restoreAll = async () => {
+      throw new Error("restoreAll exploded");
+    };
+
+    const error = await context.cleanup().catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors.map((e) => (e as Error).message)).toEqual([
+      "disable failed",
+      "restoreAll exploded",
+    ]);
+    await expect(fs.access(path.join(vaultRoot, sandboxRoot))).rejects.toThrow();
+    expect(readdirSync(lockRoot)).toHaveLength(0);
+  });
+
+  test("withVaultSandbox preserves both test body and cleanup failures when both throw", async () => {
+    const vaultRoot = await createVaultRoot("obsidian-e2e-context-both-fail-");
+
+    const error = await withVaultSandbox(
+      {
+        testName: "Both fail",
+        transport: createTransport(vaultRoot, [], { failDisable: true }),
+        vault: "dev",
+      },
+      async (context) => {
+        await context.plugin("quickadd");
+        throw new Error("test body boom");
+      },
+    ).catch((thrown: unknown) => thrown);
+
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors.map((e) => (e as Error).message)).toEqual([
+      "test body boom",
+      "disable failed",
+    ]);
+  });
 });
 
 async function createVaultRoot(prefix: string): Promise<string> {
@@ -181,10 +294,13 @@ function createTransport(
   options: {
     failDisable?: boolean;
     failMarkerClear?: boolean;
+    initiallyEnabled?: boolean;
     onEval?: (code: string) => void;
+    onPluginEnable?: () => void;
+    onPluginReload?: () => void;
   } = {},
 ): CommandTransport {
-  let enabled = false;
+  let enabled = options.initiallyEnabled ?? false;
 
   return async (request) => {
     transportCalls.push([...request.argv]);
@@ -212,7 +328,13 @@ function createTransport(
     }
 
     if (command === "plugin:enable") {
+      options.onPluginEnable?.();
       enabled = true;
+      return createExecResult(request.bin, request.argv, "");
+    }
+
+    if (command === "plugin:reload") {
+      options.onPluginReload?.();
       return createExecResult(request.bin, request.argv, "");
     }
 

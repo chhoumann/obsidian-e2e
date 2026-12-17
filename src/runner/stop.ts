@@ -4,7 +4,8 @@ import path from "node:path";
 import process from "node:process";
 import { promisify } from "node:util";
 
-import { errorHasCode, isRecord } from "../core/errors";
+import { WaitForTimeoutError, errorHasCode, isRecord } from "../core/errors";
+import { sleep, waitForValue } from "../core/wait";
 import { pathExists } from "./fs-utils";
 import { assertSecureDirIfPresent } from "./security";
 import type {
@@ -156,10 +157,6 @@ function pidAlive(pid: number, kill: KillFunction): boolean {
   }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 // kill(2) errors we tolerate so one stubborn pid never aborts tearing down the
 // rest of the tree (and never blocks the subsequent dir removal): ESRCH (already
 // exited between discovery and signalling), EPERM (a pid we no longer own - e.g.
@@ -219,17 +216,33 @@ export async function stopInstance(
 
   signalPids(pids, "SIGTERM", kill);
 
-  // Recheck liveness at least once after SIGTERM before escalating: a `do/while`
-  // (not a `while`) guarantees the recheck runs even when `graceMs` is 0 or has
-  // already elapsed, so a process that exits right after SIGTERM is never
-  // needlessly SIGKILLed.
+  // Recheck liveness at least once after SIGTERM before escalating: `waitForValue`
+  // executes at least one attempt even when `graceMs` is 0, so a process that
+  // exits right after SIGTERM is never needlessly SIGKILLed. Unexpected kill(0)
+  // errors (e.g. EIO) propagate via `catchErrors: false`.
   let survivors = pids;
   if (survivors.length > 0) {
-    const deadline = monotonicNow() + graceMs;
-    do {
-      await sleep(pollMs);
-      survivors = survivors.filter((pid) => pidAlive(pid, kill));
-    } while (survivors.length > 0 && monotonicNow() < deadline);
+    try {
+      await waitForValue(
+        async () => {
+          await sleep(pollMs);
+          survivors = survivors.filter((pid) => pidAlive(pid, kill));
+          return survivors.length === 0;
+        },
+        {
+          catchErrors: false,
+          intervalMs: 0,
+          message: `processes for ${instancePath} to exit`,
+          now: monotonicNow,
+          sleep,
+          timeoutMs: graceMs,
+        },
+      );
+    } catch (error) {
+      if (!(error instanceof WaitForTimeoutError)) {
+        throw error;
+      }
+    }
   }
   const killed = survivors.length > 0 ? signalPids(survivors, "SIGKILL", kill) : [];
 
