@@ -84,6 +84,8 @@ const START_SPEC: ArgsParserSpec = {
     ...SHARED_BOOLEAN_OPTIONS,
     "--print-env": "printEnv",
     "--no-launch": "noLaunch",
+    "--headless-only": "headlessOnly",
+    "--allow-gui": "allowGui",
     "--skip-version-guard": "skipVersionGuard",
   },
 };
@@ -98,6 +100,8 @@ const RUN_SPEC: ArgsParserSpec = {
   booleanOptions: {
     ...SHARED_BOOLEAN_OPTIONS,
     "--reload": "reload",
+    "--headless-only": "headlessOnly",
+    "--allow-gui": "allowGui",
     "--skip-version-guard": "skipVersionGuard",
   },
 };
@@ -205,7 +209,10 @@ export async function runObsidianE2ECli(
   const cwd = deps.cwd ?? process.cwd();
   const worktreePath = path.resolve(cwd, asString(parsed.options.worktree) ?? ".");
   const loadRunnerConfig = deps.loadRunnerConfig ?? realLoadRunnerConfig;
-  const config = await loadRunnerConfig(worktreePath, asString(parsed.options.config));
+  const config = await loadRunnerConfig(worktreePath, asString(parsed.options.config), {
+    env: deps.env,
+    platform: deps.exec?.platform,
+  });
 
   switch (maybeSubcommand) {
     case "provision":
@@ -431,7 +438,7 @@ async function bringUpInstance(
   });
 
   return ensure(options, config, {
-    exec: deps.exec,
+    exec: { env: deps.env, ...deps.exec },
     log: (message) => emit(humanWrite, message),
   });
 }
@@ -477,6 +484,8 @@ function toProvisionRaw(options: Record<string, string | boolean>): ProvisionRaw
 function toInstanceRaw(options: Record<string, string | boolean>): InstanceRawOptions {
   return {
     ...toProvisionRaw(options),
+    allowGui: options.allowGui === true,
+    headlessOnly: options.headlessOnly === true,
     launch: options.noLaunch === true ? false : undefined,
     obsidianApp: asString(options.obsidianApp),
     obsidianBin: asString(options.obsidianBin),
@@ -545,6 +554,8 @@ function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture">):
         SHARED_FLAGS,
         "  --print-env             emit `export OBSIDIAN_E2E_*` lines on stdout for eval",
         "  --no-launch             prepare the profile only; do not launch or verify",
+        "  --headless-only         refuse macOS GUI launches",
+        "  --allow-gui             explicitly permit a visible macOS window",
         "  --skip-version-guard    skip the minAppVersion / mid-session update guard",
       ].join("\n");
     case "stop":
@@ -573,6 +584,8 @@ function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture">):
         "Flags:",
         SHARED_FLAGS,
         "  --reload                redeploy like `start` first: reload and verify the plugin",
+        "  --headless-only         refuse macOS GUI launches",
+        "  --allow-gui             explicitly permit a visible macOS window",
         "  --skip-version-guard    skip the minAppVersion / mid-session update guard",
       ].join("\n");
   }

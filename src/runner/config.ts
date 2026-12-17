@@ -6,6 +6,11 @@ import { pathExists } from "./fs-utils";
 import type { ReadyProbe, ResolvedAndroidConfig, ResolvedRunnerConfig } from "./types";
 import { defaultObsidianApp } from "./version-guard";
 
+interface Runtime {
+  platform?: NodeJS.Platform;
+  env?: NodeJS.ProcessEnv;
+}
+
 export const CONFIG_FILE_NAME = "obsidian-e2e.config.mjs";
 
 const PLUGIN_ID_PATTERN = /^[a-z0-9-]+$/;
@@ -19,6 +24,7 @@ const PLUGIN_ID_PATTERN = /^[a-z0-9-]+$/;
 export async function loadRunnerConfig(
   worktreePath: string,
   explicitConfigPath?: string,
+  runtime?: Runtime,
 ): Promise<ResolvedRunnerConfig> {
   const configPath = explicitConfigPath
     ? path.resolve(explicitConfigPath)
@@ -39,13 +45,14 @@ export async function loadRunnerConfig(
     );
   }
 
-  return resolveRunnerConfig(raw, configPath);
+  return resolveRunnerConfig(raw, configPath, runtime);
 }
 
 /** Validate a raw config object and apply defaults. Exported for direct testing. */
 export function resolveRunnerConfig(
   raw: Record<string, unknown>,
   source = "config",
+  { platform = process.platform, env = process.env }: Runtime = {},
 ): ResolvedRunnerConfig {
   const pluginId = raw.pluginId;
   if (typeof pluginId !== "string" || pluginId.length === 0) {
@@ -74,8 +81,10 @@ export function resolveRunnerConfig(
     envPrefix: optionalString(raw.envPrefix, "envPrefix", source),
     profileRoot:
       optionalString(raw.profileRoot, "profileRoot", source) ?? `/tmp/${pluginId}-obsidian-e2e`,
-    appName: optionalString(raw.appName, "appName", source) ?? defaultObsidianApp(),
-    obsidianBin: optionalString(raw.obsidianBin, "obsidianBin", source) ?? "obsidian",
+    appName: optionalString(raw.appName, "appName", source) ?? defaultObsidianApp(platform, env),
+    obsidianBin:
+      optionalString(raw.obsidianBin, "obsidianBin", source) ??
+      (env.OBSIDIAN_CLI || env.OBSIDIAN_BIN || "obsidian"),
     android: resolveAndroidConfig(raw.android, source),
   };
 }

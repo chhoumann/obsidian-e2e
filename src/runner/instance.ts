@@ -74,6 +74,8 @@ export function resolveInstanceOptions(
     instanceId,
     instancePath,
     launch: raw.launch ?? true,
+    headlessOnly: raw.headlessOnly,
+    allowGui: raw.allowGui,
     obsidianApp: raw.obsidianApp ?? config.appName,
     obsidianBin: raw.obsidianBin ?? config.obsidianBin,
     obsidianHome,

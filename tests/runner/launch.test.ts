@@ -118,7 +118,7 @@ describe("launchObsidianInstance", () => {
     const target = await makeLaunchTarget("Obsidian");
     const { execFile, calls } = makeExec(() => ok(""));
 
-    await launchObsidianInstance(target, { execFile, platform: "darwin" });
+    await launchObsidianInstance(target, { execFile, platform: "darwin", env: {} });
 
     expect(calls).toHaveLength(1);
     expect(calls[0]?.file).toBe("/usr/bin/open");
@@ -183,6 +183,7 @@ describe("launchObsidianInstance", () => {
       `--user-data-dir=${target.userDataPath}`,
       "--password-store=basic",
       "--mute-audio",
+      "--disable-dev-shm-usage",
     ]);
     expect(spawned[0]?.env.HOME).toBe(target.obsidianHome);
     expect(spawned[0]?.env.WAYLAND_DISPLAY).toBeUndefined();

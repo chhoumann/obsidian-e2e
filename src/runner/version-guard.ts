@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -55,8 +56,11 @@ export interface MinAppVersionResult {
   minAppVersion: string;
 }
 
-export function defaultObsidianApp(platform: NodeJS.Platform = process.platform): string {
-  return platform === "linux" ? defaultObsidianExecutable(platform) : "Obsidian";
+export function defaultObsidianApp(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return platform === "linux" ? defaultObsidianExecutable(platform, env) : "Obsidian";
 }
 
 export function macObsidianConfigDir(): string {
@@ -79,7 +83,15 @@ export function bundledAsarCandidates(
   platform: NodeJS.Platform = process.platform,
 ): string[] {
   if (platform === "linux") {
-    return [path.join(path.dirname(obsidianApp), "resources", "obsidian.asar")];
+    const asar = (app: string) => path.join(path.dirname(app), "resources", "obsidian.asar");
+    const candidates = [asar(obsidianApp)];
+    try {
+      const resolved = asar(realpathSync(obsidianApp));
+      if (resolved !== candidates[0]) candidates.push(resolved);
+    } catch {
+      // The configured location can still provide resources without an executable.
+    }
+    return candidates;
   }
   const leaf = path.join(`${obsidianApp}.app`, "Contents", "Resources", "obsidian.asar");
   return [path.join("/Applications", leaf), path.join(os.userInfo().homedir, "Applications", leaf)];
@@ -179,10 +191,7 @@ export async function resolveObsidianAppVersion(
   }
 
   let installerVersion: string | null = null;
-  // Packages expose the Linux executable through symlinks such as /usr/bin/obsidian.
-  const app =
-    platform === "linux" ? await fs.realpath(obsidianApp).catch(() => obsidianApp) : obsidianApp;
-  const candidates = options.bundledAsarCandidates ?? bundledAsarCandidates(app, platform);
+  const candidates = options.bundledAsarCandidates ?? bundledAsarCandidates(obsidianApp, platform);
   for (const candidate of candidates) {
     installerVersion = await readAsarPackageVersion(candidate);
     if (installerVersion) break;

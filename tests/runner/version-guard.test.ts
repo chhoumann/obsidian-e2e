@@ -86,6 +86,18 @@ describe("resolveObsidianAppVersion", () => {
     });
     expect(resolved.installerVersion).toBe("1.13.7");
     expect(resolved.appVersion).toBe("1.13.7");
+    await fs.mkdir(path.join(binDir, "resources"));
+    await fs.writeFile(path.join(binDir, "resources", "obsidian.asar"), buildAsar("1.14.0"));
+    expect(
+      (
+        await resolveObsidianAppVersion({
+          platform: "linux",
+          obsidianApp: path.join(binDir, "obsidian"),
+          obsidianConfigDir: resolved.configDir,
+        })
+      ).installerVersion,
+      "prefer resources beside the configured symlink",
+    ).toBe("1.14.0");
   });
 
   test("on macOS defaults to the app name that open -a takes", () => {

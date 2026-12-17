@@ -78,7 +78,7 @@ const SPECS: Record<string, Spec> = {
   launch: {
     values: ["vault", "root", "screen", "obsidian-app"],
     numbers: ["port", "scale"],
-    booleans: ["no-xvfb", "xvfb", "print-env"],
+    booleans: ["allow-gui", "headless-only", "no-xvfb", "xvfb", "print-env"],
   },
   prepare: {
     values: [...CONNECT.values, "theme", "font", "css"],
@@ -109,7 +109,7 @@ Drive the UI between them with anything: agent-browser --cdp <port>, the
 obsidian CLI, or 'capture type'.
 
   launch --vault <dir> [--port 9333] [--scale 2] [--root <dir>] [--screen 3840x3200x24]
-         [--obsidian-app <exe>] [--xvfb|--no-xvfb] [--print-env] [-- <extra obsidian args>]
+         [--allow-gui] [--headless-only] [--obsidian-app <exe>] [--xvfb|--no-xvfb] [--print-env] [-- <extra obsidian args>]
       Run a dedicated capture instance in the FOREGROUND (supervise it, e.g.
       amp orb service start). Own HOME/profile, CDP port, forced DPR.
   prepare [--width 1280] [--height 800] [--scale 2] [--theme light|dark] [--font Inter]
@@ -193,6 +193,8 @@ export async function runCaptureCli(
       if (!vaultPath) throw new Error("capture launch requires --vault <dir>");
       const options = {
         vaultPath,
+        allowGui: flags["allow-gui"] === true,
+        headlessOnly: flags["headless-only"] === true,
         root: str(flags, "root"),
         cdpPort: num(flags, "port"),
         scale: num(flags, "scale"),

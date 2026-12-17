@@ -1,3 +1,4 @@
+import type { GuiLaunchOptions } from "../core/launch-command";
 import type { Dirent } from "node:fs";
 
 /**
@@ -105,7 +106,7 @@ export interface ProvisionResult {
   worktreePath: string;
 }
 
-export interface InstanceRawOptions extends ProvisionRawOptions {
+export interface InstanceRawOptions extends ProvisionRawOptions, GuiLaunchOptions {
   launch?: boolean;
   obsidianApp?: string;
   obsidianBin?: string;
@@ -113,7 +114,7 @@ export interface InstanceRawOptions extends ProvisionRawOptions {
   skipVersionGuard?: boolean;
 }
 
-export interface InstanceOptions extends ProvisionOptions {
+export interface InstanceOptions extends ProvisionOptions, GuiLaunchOptions {
   instanceId: string;
   instancePath: string;
   launch: boolean;
