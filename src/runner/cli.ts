@@ -2,6 +2,7 @@ import { spawn as realSpawn } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 
+import { runRemoteCli } from "../remote/cli";
 import { commandErrorMessage } from "../core/errors";
 import { privateHomeEnv } from "../env/resolve-env";
 import {
@@ -70,7 +71,7 @@ export interface CliDependencies {
   android?: AndroidCliDependencies;
 }
 
-const SUBCOMMANDS = ["provision", "start", "stop", "run", "android", "capture"] as const;
+const SUBCOMMANDS = ["provision", "start", "stop", "run", "android", "capture", "remote"] as const;
 type Subcommand = (typeof SUBCOMMANDS)[number];
 
 const PROVISION_SPEC: ArgsParserSpec = {
@@ -192,6 +193,8 @@ export async function runObsidianE2ECli(
       ...deps.android,
     });
   }
+
+  if (maybeSubcommand === "remote") return runRemoteCli(rest, deps);
 
   // Capture primitives need no runner config: they talk to any Obsidian window
   // exposing CDP (typically one started by `capture launch`).
@@ -451,7 +454,9 @@ function isSubcommand(value: string): value is Subcommand {
   return (SUBCOMMANDS as readonly string[]).includes(value);
 }
 
-function specFor(subcommand: Exclude<Subcommand, "android" | "capture">): ArgsParserSpec {
+function specFor(
+  subcommand: Exclude<Subcommand, "android" | "capture" | "remote">,
+): ArgsParserSpec {
   switch (subcommand) {
     case "provision":
       return PROVISION_SPEC;
@@ -522,6 +527,7 @@ function topLevelHelp(): string {
     "  start       Provision, prepare the profile, and bring the instance up and verified.",
     "  stop        Terminate this worktree's instance and remove its profile.",
     "  run         Forward a command to the obsidian CLI, launching the instance if needed.",
+    "  remote      Run test, run, exec or capture on Linux Xvfb via Forge or Docker.",
     "  android     Drive the real Obsidian Android app on an emulator (start|stop|run).",
     "  capture     Screenshot/recording primitives over CDP (launch|prepare|screenshot|record|...).",
     "",
@@ -529,7 +535,7 @@ function topLevelHelp(): string {
   ].join("\n");
 }
 
-function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture">): string {
+function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture" | "remote">): string {
   switch (subcommand) {
     case "provision":
       return [

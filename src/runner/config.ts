@@ -3,7 +3,12 @@ import { pathToFileURL } from "node:url";
 
 import { isRecord } from "../core/errors";
 import { pathExists } from "./fs-utils";
-import type { ReadyProbe, ResolvedAndroidConfig, ResolvedRunnerConfig } from "./types";
+import type {
+  ReadyProbe,
+  RemoteConfig,
+  ResolvedAndroidConfig,
+  ResolvedRunnerConfig,
+} from "./types";
 import { defaultObsidianApp } from "./version-guard";
 
 interface Runtime {
@@ -85,7 +90,19 @@ export function resolveRunnerConfig(
     obsidianBin:
       optionalString(raw.obsidianBin, "obsidianBin", source) ??
       (env.OBSIDIAN_CLI || env.OBSIDIAN_BIN || "obsidian"),
+    remote: resolveRemoteConfig(raw.remote, source),
     android: resolveAndroidConfig(raw.android, source),
+  };
+}
+
+function resolveRemoteConfig(value: unknown, source: string): RemoteConfig | undefined {
+  if (value === undefined) return undefined;
+  if (!isRecord(value)) throw new Error(`${source} has invalid "remote": expected an object.`);
+  return {
+    include: optionalStringArray(value.include, "remote.include", source),
+    labels: optionalStringArray(value.labels, "remote.labels", source),
+    image: optionalString(value.image, "remote.image", source),
+    timeout: optionalString(value.timeout, "remote.timeout", source),
   };
 }
 

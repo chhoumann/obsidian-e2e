@@ -20,6 +20,7 @@ import { executeCommand } from "../core/transport";
 import type { CommandTransport } from "../core/types";
 import { waitForValue } from "../core/wait";
 import { privateHomeEnv } from "../env/resolve-env";
+import { isExecutableFile } from "./fs-utils";
 import { ensureSecureDir } from "./security";
 import type { ReadyProbe } from "./types";
 
@@ -127,15 +128,6 @@ const defaultSpawnDetached: SpawnDetachedFn = async (file, args, { env, cwd, log
     await log.close();
   }
 };
-
-async function isExecutableFile(file: string): Promise<boolean> {
-  try {
-    await fs.access(file, fs.constants.X_OK);
-    return (await fs.stat(file)).isFile();
-  } catch {
-    return false;
-  }
-}
 
 const defaultSocketExists = async (socketPath: string): Promise<boolean> => {
   try {
