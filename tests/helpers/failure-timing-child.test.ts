@@ -74,6 +74,9 @@ if (process.env.OBSIDIAN_E2E_TIMING_CHILD === "1") {
 
       if (command === "eval") {
         const code = rest.find((entry) => entry.startsWith("code="))?.slice("code=".length) ?? "";
+        if (code.includes("getActiveFile")) {
+          log("capture:fixture api fails");
+        }
         return createExecResult(
           request.bin,
           request.argv,
@@ -86,8 +89,14 @@ if (process.env.OBSIDIAN_E2E_TIMING_CHILD === "1") {
     vault: "dev",
   });
 
-  fixtureTest("fixture api fails", ({ obsidian }) => {
-    expect(obsidian.vaultName).toBe("elsewhere");
+  describe("fixture api failure timing", () => {
+    afterEach(() => {
+      log("afterEach:fixture api fails");
+    });
+
+    fixtureTest("fixture api fails", ({ obsidian }) => {
+      expect(obsidian.vaultName).toBe("elsewhere");
+    });
   });
 } else {
   test.skip("failure timing child helper", () => {});

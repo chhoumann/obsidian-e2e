@@ -32,8 +32,9 @@ export function createVaultApi(options: CreateVaultApiOptions): VaultApi {
       }
     },
     async exists(targetPath) {
+      const resolvedPath = await resolveFilesystemPath(options.obsidian, scopeRoot, targetPath);
+
       try {
-        const resolvedPath = await resolveFilesystemPath(options.obsidian, scopeRoot, targetPath);
         await access(resolvedPath);
         return true;
       } catch {

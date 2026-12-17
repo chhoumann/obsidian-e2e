@@ -1,7 +1,13 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 
 import { afterEach, describe, expect, test, vi } from "vite-plus/test";
+
+import { DISPATCH_COMMAND, createDispatchState } from "../../src/core/dispatch";
+import { ObsidianCommandDispatchError, ObsidianCommandTimeoutError } from "../../src/core/errors";
+import type { CommandTransport } from "../../src/core/types";
+import { createExecResult, frameEvalPayload } from "../helpers/create-exec-result";
 
 import { linuxCliSocket } from "../helpers/cli-socket";
 import { cleanupTempDirectories, createTempDir } from "../helpers/create-temp-dir";
@@ -449,5 +455,168 @@ describe("trustVaultAndVerifyPlugin", () => {
         intervalMs: 500,
       }),
     ).rejects.toThrow(/did not become available/);
+  });
+
+  test("bounds every probe timeout by the remaining overall deadline budget", async () => {
+    let clock = 0;
+    const probeTimeouts: Array<number | undefined> = [];
+    const probe: ReadyProbe = { kind: "eval", code: "x", match: "=> true" };
+    const { execFile } = makeExec((call) => {
+      if (call.args.includes("plugins:restrict")) {
+        clock += 600;
+        return ok("");
+      }
+      probeTimeouts.push(call.options?.timeout);
+      clock += 200;
+      return ok("=> false");
+    });
+
+    await expect(
+      trustVaultAndVerifyPlugin(target, probe, {
+        execFile,
+        intervalMs: 100,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        timeoutMs: 1_000,
+      }),
+    ).rejects.toThrow(/did not become available/);
+
+    // 1000ms total - 600ms spent in plugins:restrict => 400ms first probe, then 100ms remaining.
+    expect(probeTimeouts).toEqual([400, 100]);
+  });
+});
+
+describe("runner CLI bounded timeouts and recoverable dispatch", () => {
+  test("aborts a hanging runner CLI child process within its timeout instead of hanging forever", async () => {
+    const dir = await createTempDir(tempDirectories, "hanging-cli-");
+    const hangingBin = path.join(dir, "hang-cli");
+    await fs.writeFile(hangingBin, `#!${process.execPath}\nsetInterval(() => {}, 10_000);\n`, {
+      mode: 0o755,
+    });
+
+    const target: VaultExecTarget = {
+      obsidianBin: hangingBin,
+      obsidianHome: path.join(dir, "home"),
+      vaultName: "hang-vault",
+    };
+
+    const startedAt = Date.now();
+    await expect(
+      execObsidian(target, ["--version"], undefined, { timeout: 150 }),
+    ).rejects.toBeInstanceOf(ObsidianCommandTimeoutError);
+    expect(Date.now() - startedAt).toBeLessThan(3_000);
+  });
+
+  test("reloadPlugin aborts a hanging CLI process when timeoutMs expires", async () => {
+    const dir = await createTempDir(tempDirectories, "hanging-reload-");
+    const hangingBin = path.join(dir, "hang-obsidian");
+    await fs.writeFile(hangingBin, `#!${process.execPath}\nsetInterval(() => {}, 10_000);\n`, {
+      mode: 0o755,
+    });
+
+    const target: VaultExecTarget = {
+      obsidianBin: hangingBin,
+      obsidianHome: path.join(dir, "home"),
+      vaultName: "hang-vault",
+    };
+
+    const startedAt = Date.now();
+    const error = await reloadPlugin(target, "quickadd", { timeoutMs: 250 }).catch((e) => e);
+    expect(error).toBeInstanceOf(ObsidianCommandDispatchError);
+    expect((error as ObsidianCommandDispatchError).reason).toBe("undelivered");
+    expect(Date.now() - startedAt).toBeLessThan(3_000);
+  });
+
+  test("reloadPlugin recovers from a lost CLI reply via core/dispatch", async () => {
+    const target: VaultExecTarget = {
+      obsidianBin: "obsidian",
+      obsidianHome: "/tmp/home",
+      vaultName: "quickadd-worktree-a",
+    };
+    const installId = "runner-gen-1";
+    let dispatchedNonce: string | null = null;
+    let reloadExecutions = 0;
+
+    const transport: CommandTransport = async (request) => {
+      const [, command, ...rest] = request.argv;
+      const codeArg = rest.find((token) => token.startsWith("code="))?.slice("code=".length);
+      const payloadArg = rest
+        .find((token) => token.startsWith("payload="))
+        ?.slice("payload=".length);
+
+      if (command === "eval" && codeArg) {
+        if (codeArg.includes("window.handleCli=")) {
+          return createExecResult(
+            request.bin,
+            request.argv,
+            `${frameEvalPayload(codeArg, JSON.stringify({ ok: true, value: { installId } }))}\n`,
+          );
+        }
+
+        if (codeArg.includes("__obsidianE2EDispatch") && dispatchedNonce) {
+          return createExecResult(
+            request.bin,
+            request.argv,
+            `${frameEvalPayload(
+              codeArg,
+              JSON.stringify({
+                ok: true,
+                value: { installId, reply: "Reloaded", state: "done" },
+              }),
+            )}\n`,
+          );
+        }
+      }
+
+      if (command === DISPATCH_COMMAND && payloadArg) {
+        const payload = JSON.parse(payloadArg) as { argv: string[]; nonce: string };
+        expect(payload.argv).toEqual(["plugin:reload", "id=quickadd"]);
+        dispatchedNonce = payload.nonce;
+        reloadExecutions += 1;
+        // Simulate a lost reply after in-app execution succeeded.
+        throw new ObsidianCommandTimeoutError(request.bin, request.argv, request.timeoutMs ?? 0);
+      }
+
+      throw new Error(`Unexpected transport call: ${request.argv.join(" ")}`);
+    };
+
+    await expect(
+      reloadPlugin(target, "quickadd", {
+        dispatchState: createDispatchState(),
+        recoverable: true,
+        timeoutMs: 2_000,
+        transport,
+      }),
+    ).resolves.toBeUndefined();
+
+    // Executed once in-app and recovered by polling the registry instead of re-running.
+    expect(reloadExecutions).toBe(1);
+  });
+
+  test("waitForInstanceReady clamps each probe timeout to remaining deadline budget", async () => {
+    let clock = 0;
+    const timeouts: Array<number | undefined> = [];
+    const { execFile } = makeExec((call) => {
+      timeouts.push(call.options?.timeout);
+      clock += 400;
+      return ok("/tmp/other-vault\n");
+    });
+
+    await expect(
+      waitForInstanceReady(vaultTarget, {
+        execFile,
+        intervalMs: 200,
+        now: () => clock,
+        sleep: async (ms) => {
+          clock += ms;
+        },
+        socketExists: async () => true,
+        timeoutMs: 1_000,
+      }),
+    ).rejects.toThrow(/did not become ready/);
+
+    expect(timeouts).toEqual([1_000, 400]);
   });
 });

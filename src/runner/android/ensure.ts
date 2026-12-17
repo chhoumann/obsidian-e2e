@@ -1,5 +1,7 @@
 import path from "node:path";
 
+import { WaitForTimeoutError } from "../../core/errors";
+import { waitForValue } from "../../core/wait";
 import { pathExists, shellQuote } from "../fs-utils";
 import { assertRequiredPluginFiles } from "../provision";
 import type { ResolvedAndroidConfig, ResolvedRunnerConfig } from "../types";
@@ -100,14 +102,23 @@ async function waitForVaultOpen(
 ): Promise<void> {
   const now = adbDeps.now ?? (() => Date.now());
   const sleep = adbDeps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const deadline = now() + VAULT_OPEN_TIMEOUT_MS;
-  while (now() < deadline) {
-    if ((await currentVaultName(cdpPort, cdp)) === vaultName) return;
-    await sleep(VAULT_OPEN_POLL_MS);
+
+  try {
+    await waitForValue(async () => (await currentVaultName(cdpPort, cdp)) === vaultName, {
+      intervalMs: VAULT_OPEN_POLL_MS,
+      message: `vault "${vaultName}" to open`,
+      now,
+      sleep,
+      timeoutMs: VAULT_OPEN_TIMEOUT_MS,
+    });
+  } catch (error) {
+    if (error instanceof WaitForTimeoutError) {
+      throw new Error(
+        `Obsidian did not open the vault "${vaultName}" within ${VAULT_OPEN_TIMEOUT_MS}ms.`,
+      );
+    }
+    throw error;
   }
-  throw new Error(
-    `Obsidian did not open the vault "${vaultName}" within ${VAULT_OPEN_TIMEOUT_MS}ms.`,
-  );
 }
 
 /**

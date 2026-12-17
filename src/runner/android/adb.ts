@@ -2,7 +2,8 @@ import { spawn as realSpawn } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 
-import { commandErrorMessage } from "../../core/errors";
+import { WaitForTimeoutError, commandErrorMessage } from "../../core/errors";
+import { waitForValue } from "../../core/wait";
 import type { ExecFileFn } from "../launch";
 import type { ResolvedAndroidConfig } from "../types";
 
@@ -134,23 +135,39 @@ export async function ensureEmulator(
     path.join(logDir, "emulator.log"),
   );
 
-  const deadline = now() + config.bootTimeoutMs;
-  while (now() < deadline) {
-    const serial = await findEmulatorSerial(config, deps);
-    if (serial) {
-      const booted = await adbShell(
-        { adbBin: config.adbBin, serial },
-        "getprop sys.boot_completed",
-        deps,
-      ).catch(() => "");
-      if (booted === "1") return serial;
+  try {
+    return await waitForValue(
+      async ({ remainingMs }) => {
+        const serial = await findEmulatorSerial(config, deps);
+        if (serial) {
+          const booted = await adbShell(
+            { adbBin: config.adbBin, serial },
+            "getprop sys.boot_completed",
+            deps,
+            Math.max(1, Math.min(30_000, remainingMs)),
+          ).catch(() => "");
+          if (booted === "1") return serial;
+        }
+        return false;
+      },
+      {
+        catchErrors: false,
+        intervalMs: BOOT_POLL_INTERVAL_MS,
+        message: `Android emulator boot for AVD "${config.avd}"`,
+        now,
+        sleep,
+        timeoutMs: config.bootTimeoutMs,
+      },
+    );
+  } catch (error) {
+    if (error instanceof WaitForTimeoutError) {
+      throw new Error(
+        `Android emulator for AVD "${config.avd}" did not boot within ${config.bootTimeoutMs}ms. ` +
+          `See ${path.join(logDir, "emulator.log")}.`,
+      );
     }
-    await sleep(BOOT_POLL_INTERVAL_MS);
+    throw error;
   }
-  throw new Error(
-    `Android emulator for AVD "${config.avd}" did not boot within ${config.bootTimeoutMs}ms. ` +
-      `See ${path.join(logDir, "emulator.log")}.`,
-  );
 }
 
 /** Whether the Obsidian app is installed on the device. */
@@ -221,18 +238,38 @@ export async function startApp(
   const { now, sleep } = resolveDeps(deps);
   await adbShell(target, `am start -n ${OBSIDIAN_PACKAGE}/.MainActivity`, deps);
 
-  const deadline = now() + timeoutMs;
-  while (now() < deadline) {
-    const pid = await appPid(target, deps);
-    if (pid) {
-      const sockets = await adbShell(target, "cat /proc/net/unix", deps).catch(() => "");
-      if (sockets.includes(`webview_devtools_remote_${pid}`)) return pid;
+  try {
+    return await waitForValue(
+      async ({ remainingMs }) => {
+        const pid = await appPid(target, deps);
+        if (pid) {
+          const sockets = await adbShell(
+            target,
+            "cat /proc/net/unix",
+            deps,
+            Math.max(1, Math.min(30_000, remainingMs)),
+          ).catch(() => "");
+          if (sockets.includes(`webview_devtools_remote_${pid}`)) return pid;
+        }
+        return false;
+      },
+      {
+        catchErrors: false,
+        intervalMs: 1_000,
+        message: `Obsidian webview devtools socket on ${target.serial}`,
+        now,
+        sleep,
+        timeoutMs,
+      },
+    );
+  } catch (error) {
+    if (error instanceof WaitForTimeoutError) {
+      throw new Error(
+        `Obsidian did not expose its webview devtools socket within ${timeoutMs}ms on ${target.serial}.`,
+      );
     }
-    await sleep(1_000);
+    throw error;
   }
-  throw new Error(
-    `Obsidian did not expose its webview devtools socket within ${timeoutMs}ms on ${target.serial}.`,
-  );
 }
 
 /** Forward the host CDP port to the app's webview devtools socket. */

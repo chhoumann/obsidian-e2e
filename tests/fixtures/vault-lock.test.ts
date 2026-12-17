@@ -3,9 +3,12 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { createInterface } from "node:readline";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import vm from "node:vm";
 
 import { afterEach, describe, expect, test } from "vite-plus/test";
 
+import { createObsidianClient } from "../../src/core/client";
+import { ObsidianCommandError } from "../../src/core/errors";
 import {
   acquireVaultRunLock,
   clearVaultRunLockMarker,
@@ -314,6 +317,219 @@ describe("vault lock", () => {
     expect(waiterReleased.releasedAt).toBeGreaterThanOrEqual(waiterAcquired.acquiredAt ?? 0);
     await expect(waiter.exit).resolves.toMatchObject({ code: 0, signal: null });
     childProcesses.delete(waiter.child);
+  });
+
+  test("heartbeat updates are atomic so concurrent readers never see truncated JSON", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-atomic-");
+    const vaultPath = "/tmp/atomic-heartbeat-vault";
+    const lock = await acquireVaultRunLock({
+      heartbeatMs: 5,
+      lockRoot,
+      staleMs: 5_000,
+      vaultName: "dev",
+      vaultPath,
+    });
+
+    try {
+      const metadataPath = path.join(lock.lockDir, "lock.json");
+      const initialHeartbeat = lock.metadata.heartbeatAt;
+      let observedUpdate = false;
+
+      for (let i = 0; i < 60; i += 1) {
+        const raw = await fs.readFile(metadataPath, "utf8");
+        const parsed = JSON.parse(raw) as { ownerId: string; heartbeatAt: number };
+        expect(parsed.ownerId).toBe(lock.metadata.ownerId);
+        if (parsed.heartbeatAt > initialHeartbeat) {
+          observedUpdate = true;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+
+      expect(observedUpdate).toBe(true);
+      const entries = await fs.readdir(lock.lockDir);
+      expect(entries).toEqual(["lock.json"]);
+    } finally {
+      await lock.release();
+    }
+  });
+
+  test("release is strictly idempotent and never double-decrements refs or deletes another holder's lock", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-idempotent-");
+    const vaultPath = "/tmp/idempotent-vault";
+
+    const first = await acquireVaultRunLock({
+      heartbeatMs: 10_000,
+      lockRoot,
+      onBusy: "fail",
+      vaultName: "dev",
+      vaultPath,
+    });
+    const second = await acquireVaultRunLock({
+      heartbeatMs: 10_000,
+      lockRoot,
+      onBusy: "fail",
+      vaultName: "dev",
+      vaultPath,
+    });
+
+    // Calling release() multiple times on the first handle must only decrement once.
+    await Promise.all([first.release(), first.release()]);
+    await first.release();
+    await expect(fs.access(first.lockDir)).resolves.toBeUndefined();
+
+    // Now release the second handle; the lock should be removed.
+    await second.release();
+    await expect(fs.access(first.lockDir)).rejects.toThrow();
+
+    // Acquire a brand-new lock, then call release() again on the already-released handles.
+    const third = await acquireVaultRunLock({
+      heartbeatMs: 10_000,
+      lockRoot,
+      onBusy: "fail",
+      vaultName: "dev",
+      vaultPath,
+    });
+
+    await first.release();
+    await second.release();
+    const inspected = await inspectVaultRunLock({ lockRoot, vaultPath });
+    expect(inspected?.metadata.ownerId).toBe(third.metadata.ownerId);
+
+    await third.release();
+    await expect(fs.access(third.lockDir)).rejects.toThrow();
+  });
+
+  test("release protects a lock whose ownership token changed on disk", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-token-");
+    const vaultPath = "/tmp/wrong-token-vault";
+
+    const lock = await acquireVaultRunLock({
+      heartbeatMs: 10_000,
+      lockRoot,
+      vaultName: "dev",
+      vaultPath,
+    });
+
+    // Simulate another process having taken over the lock directory.
+    await fs.writeFile(
+      path.join(lock.lockDir, "lock.json"),
+      `${JSON.stringify({ ...lock.metadata, ownerId: "new-holder-owner" }, null, 2)}\n`,
+      "utf8",
+    );
+
+    await lock.release();
+
+    // The replacement holder's lock must still exist untouched.
+    const inspected = await inspectVaultRunLock({ lockRoot, vaultPath });
+    expect(inspected?.metadata.ownerId).toBe("new-holder-owner");
+  });
+
+  test("concurrent stale lock takeovers across processes never delete the winner's fresh lock", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-race-");
+    const vaultPath = "/tmp/race-stale-vault";
+    const staleMs = 150;
+
+    // Seed a stale lock on disk.
+    const lockDir = path.join(
+      lockRoot,
+      createHash("sha256").update(path.resolve(vaultPath)).digest("hex"),
+    );
+    await fs.mkdir(lockDir, { recursive: true });
+    await fs.writeFile(
+      path.join(lockDir, "lock.json"),
+      `${JSON.stringify(
+        {
+          acquiredAt: Date.now() - 60_000,
+          cwd: "/tmp/crashed",
+          heartbeatAt: Date.now() - 60_000,
+          hostname: "crashed-host",
+          ownerId: "crashed-owner",
+          pid: 1,
+          staleMs,
+          vaultName: "dev",
+          vaultPath,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    // Launch two contenders simultaneously to race on taking over the stale lock.
+    const contenderA = spawnVaultLockChild("hold", lockRoot, vaultPath, staleMs);
+    const contenderB = spawnVaultLockChild("hold", lockRoot, vaultPath, staleMs);
+
+    await Promise.all([contenderA.nextEvent("attempting"), contenderB.nextEvent("attempting")]);
+
+    const acquiredA = contenderA.nextEvent("acquired", 5_000);
+    const acquiredB = contenderB.nextEvent("acquired", 5_000);
+
+    const firstWinner = await Promise.race([
+      acquiredA.then((event) => ({
+        event,
+        handle: contenderA,
+        other: contenderB,
+        otherAcquired: acquiredB,
+      })),
+      acquiredB.then((event) => ({
+        event,
+        handle: contenderB,
+        other: contenderA,
+        otherAcquired: acquiredA,
+      })),
+    ]);
+
+    // While the winner holds the lock, the on-disk lock must remain owned by the winner.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    const midState = await inspectVaultRunLock({ lockRoot, staleMs: 5_000, vaultPath });
+    expect(midState?.metadata.ownerId).toBe(firstWinner.event.ownerId);
+
+    firstWinner.handle.release();
+    const firstReleased = await firstWinner.handle.nextEvent("released", 5_000);
+    const secondWinner = await firstWinner.otherAcquired;
+
+    expect(secondWinner.ownerId).not.toBe(firstWinner.event.ownerId);
+    expect(secondWinner.acquiredAt).toBeGreaterThanOrEqual(firstReleased.releasedAt ?? 0);
+
+    firstWinner.other.release();
+    await firstWinner.other.nextEvent("released", 5_000);
+    await expect(contenderA.exit).resolves.toMatchObject({ code: 0, signal: null });
+    await expect(contenderB.exit).resolves.toMatchObject({ code: 0, signal: null });
+    childProcesses.delete(contenderA.child);
+    childProcesses.delete(contenderB.child);
+  });
+
+  test("clearVaultRunLockMarker surfaces non-zero CLI failures instead of masking them", async () => {
+    const client = createObsidianClient({
+      transport: async (request) => {
+        const failedResult = {
+          argv: request.argv,
+          command: request.bin,
+          exitCode: 1,
+          stderr: "socket closed",
+          stdout: "",
+        };
+        if (request.allowNonZeroExit) {
+          return failedResult;
+        }
+        throw new ObsidianCommandError("Obsidian command failed with exit code 1", failedResult);
+      },
+      vault: "dev",
+    });
+
+    await expect(clearVaultRunLockMarker(client)).rejects.toBeInstanceOf(ObsidianCommandError);
+  });
+
+  test("clearVaultRunLockMarker handles an already-absent marker cleanly", async () => {
+    const obsidian = createStubObsidianClient({
+      onEval(code) {
+        // Execute the generated eval snippet in an isolated scope with no lock marker set.
+        return vm.runInNewContext(code, { app: {}, window: {} });
+      },
+      vaultRoot: "/tmp/dev-vault",
+    });
+
+    await expect(clearVaultRunLockMarker(obsidian)).resolves.toBeUndefined();
   });
 });
 

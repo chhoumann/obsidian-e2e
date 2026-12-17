@@ -3,6 +3,7 @@ import path from "node:path";
 import { afterEach, describe, expect, test } from "vite-plus/test";
 
 import { createSandboxApi } from "../../src/vault/sandbox";
+import { resolveFilesystemPath, resolveVaultPath } from "../../src/vault/paths";
 import { createVaultApi } from "../../src/vault/vault";
 import { waitForValue } from "../../src/core/wait";
 import type { ObsidianClient } from "../../src/core/types";
@@ -258,6 +259,43 @@ describe("createSandboxApi", () => {
         title: "Third",
       },
     });
+  });
+
+  test("rejects traversal attempts that try to escape scopeRoot or the vault root", async () => {
+    const vaultRoot = await createVaultRoot();
+    const obsidian = createStubClient(vaultRoot);
+    const sandbox = await createSandboxApi({
+      obsidian,
+      sandboxRoot: "__obsidian_e2e__",
+      testName: "Containment",
+    });
+
+    // Benign intra-sandbox normalization remains allowed.
+    await sandbox.write("nested/../allowed.md", "ok");
+    await expect(sandbox.read("allowed.md")).resolves.toBe("ok");
+
+    for (const escaping of [
+      "../escape.md",
+      "../../escape.md",
+      "nested/../../escape.md",
+      "..\\escape.md",
+      "/etc/passwd",
+    ]) {
+      expect(() => sandbox.path(escaping)).toThrow(/escapes/i);
+      expect(() => resolveVaultPath(sandbox.root, escaping)).toThrow(/escapes/i);
+      await expect(resolveFilesystemPath(obsidian, sandbox.root, escaping)).rejects.toThrow(
+        /escapes/i,
+      );
+      await expect(sandbox.write(escaping, "bad")).rejects.toThrow(/escapes/i);
+      await expect(sandbox.read(escaping)).rejects.toThrow(/escapes/i);
+      await expect(sandbox.delete(escaping)).rejects.toThrow(/escapes/i);
+      await expect(sandbox.exists(escaping)).rejects.toThrow(/escapes/i);
+    }
+
+    // Vault-level scope also rejects escaping the vault root.
+    await expect(resolveFilesystemPath(obsidian, "", "../outside.md")).rejects.toThrow(
+      /escapes the vault root/i,
+    );
   });
 });
 

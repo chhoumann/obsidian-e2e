@@ -96,4 +96,38 @@ describe("CdpClient protocol errors", () => {
     expect(result.exception).toBe("CDP protocol error: Execution context was destroyed.");
     expect(result.value).toBeUndefined();
   });
+
+  test("CdpClient.call rejects when no reply arrives within timeoutMs", async () => {
+    let listener: (data: string) => void = () => {};
+    let callCount = 0;
+    const socket: CdpSocket = {
+      send: (data) => {
+        callCount += 1;
+        const message = JSON.parse(data) as { id: number; method: string };
+        // Drop the reply for the first call; answer the second call normally.
+        if (message.method === "Page.enable") {
+          queueMicrotask(() => listener(JSON.stringify({ id: message.id, result: { ok: true } })));
+        }
+      },
+      close: () => {},
+      onMessage: (l) => {
+        listener = l;
+      },
+    };
+    const client = await CdpClient.connect(9222, {
+      fetchJson: () => Promise.resolve([{ type: "page", webSocketDebuggerUrl: "ws://fake" }]),
+      connect: () => Promise.resolve(socket),
+    });
+
+    await expect(client.call("Page.captureScreenshot", {}, { timeoutMs: 40 })).rejects.toThrow(
+      /CDP Page\.captureScreenshot failed: CDP Page\.captureScreenshot timed out after 40ms/,
+    );
+
+    // Subsequent calls on the same client continue working cleanly.
+    await expect(client.call("Page.enable", {}, { timeoutMs: 1_000 })).resolves.toEqual({
+      ok: true,
+    });
+    expect(callCount).toBe(2);
+    client.close();
+  });
 });

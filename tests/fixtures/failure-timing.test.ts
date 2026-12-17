@@ -53,6 +53,8 @@ test("captures failures before the test's own cleanup runs", { timeout: 60_000 }
     "afterEach:passes on retry",
     "afterEach:cleanup throws",
     "capture:cleanup throws",
+    "capture:fixture api fails",
+    "afterEach:fixture api fails",
   ]);
   expect(readdirSync(artifactsDir)).toEqual([expect.stringMatching(/^fixture-api-fails-/u)]);
 });
