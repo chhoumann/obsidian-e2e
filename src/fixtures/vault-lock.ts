@@ -50,6 +50,7 @@ export interface AcquireVaultRunLockOptions extends SharedVaultLockOptions {
 interface HeldVaultRunLock {
   heartbeat: NodeJS.Timeout;
   heartbeatInFlight: Promise<void> | null;
+  heartbeatStopped: boolean;
   lockDir: string;
   metadata: VaultRunLockMetadata;
   metadataPath: string;
@@ -150,6 +151,7 @@ export async function acquireVaultRunLock({
   const nextHeldLock: HeldVaultRunLock = {
     heartbeat: undefined as unknown as NodeJS.Timeout,
     heartbeatInFlight: null,
+    heartbeatStopped: false,
     lockDir,
     metadata,
     metadataPath,
@@ -158,7 +160,7 @@ export async function acquireVaultRunLock({
   };
 
   const heartbeat = setInterval(() => {
-    if (nextHeldLock.released || nextHeldLock.heartbeatInFlight) {
+    if (nextHeldLock.released || nextHeldLock.heartbeatStopped || nextHeldLock.heartbeatInFlight) {
       return;
     }
 
@@ -223,6 +225,22 @@ export async function readVaultRunLockMarker(
   );
 }
 
+/**
+ * Stops the heartbeat interval for an active lock and waits for any in-flight
+ * atomic heartbeat write to settle, without removing the lock directory.
+ */
+export async function quiesceVaultRunLockHeartbeat(
+  lock: Pick<VaultRunLock, "lockDir" | "metadata">,
+): Promise<void> {
+  const heldLock = heldLocks.get(lock.lockDir);
+
+  if (!heldLock || heldLock.metadata.ownerId !== lock.metadata.ownerId) {
+    return;
+  }
+
+  await stopHeartbeat(heldLock);
+}
+
 function createVaultLockKey(vaultPath: string): string {
   return createHash("sha256").update(path.resolve(vaultPath)).digest("hex");
 }
@@ -272,15 +290,12 @@ async function releaseHeldLockRef(heldLock: HeldVaultRunLock): Promise<void> {
   }
 
   heldLock.released = true;
-  clearInterval(heldLock.heartbeat);
 
   if (heldLocks.get(heldLock.lockDir) === heldLock) {
     heldLocks.delete(heldLock.lockDir);
   }
 
-  if (heldLock.heartbeatInFlight) {
-    await heldLock.heartbeatInFlight.catch(() => {});
-  }
+  await stopHeartbeat(heldLock);
 
   const currentLock = await readLockMetadataStrict(heldLock.lockDir);
 
@@ -316,19 +331,29 @@ async function releaseHeldLockRef(heldLock: HeldVaultRunLock): Promise<void> {
   await rm(releasingDir, { force: true, recursive: true });
 }
 
+async function stopHeartbeat(heldLock: HeldVaultRunLock): Promise<void> {
+  heldLock.heartbeatStopped = true;
+  clearInterval(heldLock.heartbeat);
+
+  if (heldLock.heartbeatInFlight) {
+    await heldLock.heartbeatInFlight.catch(() => {});
+  }
+}
+
 async function refreshHeartbeat(heldLock: HeldVaultRunLock): Promise<void> {
-  if (heldLock.released) {
+  if (heldLock.released || heldLock.heartbeatStopped) {
     return;
   }
 
   const currentLock = await readLockMetadataStrict(heldLock.lockDir);
 
   if (!currentLock || currentLock.ownerId !== heldLock.metadata.ownerId) {
+    heldLock.heartbeatStopped = true;
     clearInterval(heldLock.heartbeat);
     return;
   }
 
-  if (heldLock.released) {
+  if (heldLock.released || heldLock.heartbeatStopped) {
     return;
   }
 

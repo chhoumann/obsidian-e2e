@@ -13,6 +13,7 @@ import {
   acquireVaultRunLock,
   clearVaultRunLockMarker,
   inspectVaultRunLock,
+  quiesceVaultRunLockHeartbeat,
   readVaultRunLockMarker,
 } from "../../src/fixtures/vault-lock";
 import {
@@ -346,6 +347,7 @@ describe("vault lock", () => {
       }
 
       expect(observedUpdate).toBe(true);
+      await quiesceVaultRunLockHeartbeat(lock);
       const entries = await fs.readdir(lock.lockDir);
       expect(entries).toEqual(["lock.json"]);
     } finally {

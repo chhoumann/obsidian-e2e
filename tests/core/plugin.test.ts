@@ -2,8 +2,12 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 import { createObsidianClient } from "../../src/core/client";
-import { ObsidianCommandError, ObsidianCommandTimeoutError } from "../../src/core/errors";
-import { sleep, waitForValue } from "../../src/core/wait";
+import {
+  ObsidianCommandError,
+  ObsidianCommandTimeoutError,
+  WaitForTimeoutError,
+} from "../../src/core/errors";
+import { waitForValue } from "../../src/core/wait";
 import {
   cleanupTempDirectories,
   createTempDir as createTrackedTempDir,
@@ -16,6 +20,7 @@ import type { CommandTransport, ExecOptions } from "../../src/core/types";
 const tempDirectories: string[] = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   await cleanupTempDirectories(tempDirectories);
 });
 
@@ -54,8 +59,11 @@ describe("plugin data restore", () => {
 
 describe("plugin readiness helpers", () => {
   test("reload can wait until a plugin is loaded and its command is registered again", async () => {
+    vi.useFakeTimers();
+
     let readyAttempts = 0;
     let commandAttempts = 0;
+    const observedCommands: string[] = [];
 
     const transport = vi.fn<CommandTransport>().mockImplementation(async (request) => {
       if (request.argv[0] === "--help") {
@@ -63,6 +71,7 @@ describe("plugin readiness helpers", () => {
       }
 
       const [, command, ...rest] = request.argv;
+      observedCommands.push(command ?? "");
       const args = Object.fromEntries(
         rest
           .filter((entry) => entry.includes("="))
@@ -113,17 +122,49 @@ describe("plugin readiness helpers", () => {
       vault: "dev",
     });
 
-    await expect(
-      client.plugin("quickadd").reload({
+    let settled = false;
+    const reloadPromise = client
+      .plugin("quickadd")
+      .reload({
         readyOptions: {
           commandId: "quickadd:list",
         },
         waitUntilReady: true,
-      }),
-    ).resolves.toBeUndefined();
+      })
+      .finally(() => {
+        settled = true;
+      });
 
-    expect(readyAttempts).toBeGreaterThan(1);
-    expect(commandAttempts).toBeGreaterThan(1);
+    // Attempt 1 (t=0): plugin:reload runs first, then eval reports not yet loaded;
+    // commands is not queried before the plugin reports loaded.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(false);
+    expect(readyAttempts).toBe(1);
+    expect(commandAttempts).toBe(0);
+    expect(observedCommands).toEqual(["plugin", "plugin:reload", "eval"]);
+
+    // Attempt 2 (t=1): plugin reports loaded, command is not registered yet.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toBe(false);
+    expect(readyAttempts).toBe(2);
+    expect(commandAttempts).toBe(1);
+
+    // Attempt 3 (t=2): plugin is loaded and command is registered.
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(reloadPromise).resolves.toBeUndefined();
+
+    expect(settled).toBe(true);
+    expect(readyAttempts).toBe(3);
+    expect(commandAttempts).toBe(2);
+    expect(observedCommands).toEqual([
+      "plugin",
+      "plugin:reload",
+      "eval",
+      "eval",
+      "commands",
+      "eval",
+      "commands",
+    ]);
     expect(transport).toHaveBeenCalledWith(
       expect.objectContaining({
         argv: ["vault=dev", "plugin:reload", "id=quickadd"],
@@ -131,21 +172,182 @@ describe("plugin readiness helpers", () => {
     );
   });
 
+  test("reload times out when the expected command never registers", async () => {
+    vi.useFakeTimers();
+
+    let commandAttempts = 0;
+
+    const transport = vi.fn<CommandTransport>().mockImplementation(async (request) => {
+      const [, command, ...rest] = request.argv;
+      const args = Object.fromEntries(
+        rest
+          .filter((entry) => entry.includes("="))
+          .map((entry) => {
+            const [key, ...value] = entry.split("=");
+            return [key, value.join("=")];
+          }),
+      );
+
+      if (command === "plugin") {
+        return createExecResult(request.bin, request.argv, "enabled\ttrue\n");
+      }
+
+      if (command === "plugin:reload") {
+        return createExecResult(request.bin, request.argv, "");
+      }
+
+      if (command === "eval") {
+        return createExecResult(
+          request.bin,
+          request.argv,
+          `${frameEvalPayload(String(args.code ?? ""), JSON.stringify({ ok: true, value: true }))}\n`,
+        );
+      }
+
+      if (command === "commands") {
+        commandAttempts += 1;
+        return createExecResult(request.bin, request.argv, "");
+      }
+
+      throw new Error(`Unhandled transport request: ${request.argv.join(" ")}`);
+    });
+
+    const client = createObsidianClient({
+      intervalMs: 10,
+      timeoutMs: 25,
+      transport,
+      vault: "dev",
+    });
+
+    let caughtError: unknown;
+    const reloadPromise = client
+      .plugin("quickadd")
+      .reload({
+        readyOptions: {
+          commandId: "quickadd:list",
+        },
+        waitUntilReady: true,
+      })
+      .catch((error: unknown) => {
+        caughtError = error;
+      });
+
+    await vi.advanceTimersByTimeAsync(20);
+    expect(caughtError).toBeUndefined();
+    expect(commandAttempts).toBe(3);
+
+    await vi.advanceTimersByTimeAsync(5);
+    await reloadPromise;
+
+    expect(caughtError).toBeInstanceOf(WaitForTimeoutError);
+    expect((caughtError as Error).message).toBe(
+      'Timed out waiting for plugin "quickadd" to be ready with command "quickadd:list" after 25ms.',
+    );
+    expect(commandAttempts).toBe(3);
+  });
+
+  test("reload times out with the last command error when command lookup fails", async () => {
+    vi.useFakeTimers();
+
+    let commandAttempts = 0;
+    const lookupTimeout = new ObsidianCommandTimeoutError(
+      "obsidian",
+      ["vault=dev", "commands", "filter=quickadd:list"],
+      10,
+    );
+
+    const transport = vi.fn<CommandTransport>().mockImplementation(async (request) => {
+      const [, command, ...rest] = request.argv;
+      const args = Object.fromEntries(
+        rest
+          .filter((entry) => entry.includes("="))
+          .map((entry) => {
+            const [key, ...value] = entry.split("=");
+            return [key, value.join("=")];
+          }),
+      );
+
+      if (command === "plugin") {
+        return createExecResult(request.bin, request.argv, "enabled\ttrue\n");
+      }
+
+      if (command === "plugin:reload") {
+        return createExecResult(request.bin, request.argv, "");
+      }
+
+      if (command === "eval") {
+        return createExecResult(
+          request.bin,
+          request.argv,
+          `${frameEvalPayload(String(args.code ?? ""), JSON.stringify({ ok: true, value: true }))}\n`,
+        );
+      }
+
+      if (command === "commands") {
+        commandAttempts += 1;
+        throw lookupTimeout;
+      }
+
+      throw new Error(`Unhandled transport request: ${request.argv.join(" ")}`);
+    });
+
+    const client = createObsidianClient({
+      intervalMs: 10,
+      timeoutMs: 25,
+      transport,
+      vault: "dev",
+    });
+
+    let caughtError: unknown;
+    const reloadPromise = client
+      .plugin("quickadd")
+      .reload({
+        readyOptions: {
+          commandId: "quickadd:list",
+        },
+        waitUntilReady: true,
+      })
+      .catch((error: unknown) => {
+        caughtError = error;
+      });
+
+    await vi.advanceTimersByTimeAsync(25);
+    await reloadPromise;
+
+    expect(commandAttempts).toBe(3);
+    expect(caughtError).toBeInstanceOf(WaitForTimeoutError);
+    expect((caughtError as WaitForTimeoutError).causeError).toBe(lookupTimeout);
+  });
+
   test("waitForData tolerates missing and invalid data until the predicate matches", async () => {
     const vaultRoot = await createVaultRoot();
     const pluginDataPath = path.join(vaultRoot, ".obsidian", "plugins", "quickadd", "data.json");
+    let attempts = 0;
+    let clock = 0;
     const client = createStubObsidianClient({
       vaultRoot,
-      waitFor: (callback, options) => waitForValue(callback, options),
+      waitFor: (callback, options) =>
+        waitForValue(
+          async () => {
+            attempts += 1;
+            if (attempts === 2) {
+              await fs.mkdir(path.dirname(pluginDataPath), { recursive: true });
+              await fs.writeFile(pluginDataPath, '{"count":', "utf8");
+            } else if (attempts === 3) {
+              await fs.writeFile(pluginDataPath, '{\n  "count": 2\n}\n', "utf8");
+            }
+            return callback();
+          },
+          {
+            ...options,
+            now: () => clock,
+            sleep: async (ms) => {
+              clock += ms;
+            },
+          },
+        ),
     });
     const plugin = client.plugin("quickadd");
-
-    setTimeout(async () => {
-      await fs.mkdir(path.dirname(pluginDataPath), { recursive: true });
-      await fs.writeFile(pluginDataPath, '{"count":', "utf8");
-      await sleep(5);
-      await fs.writeFile(pluginDataPath, '{\n  "count": 2\n}\n', "utf8");
-    }, 5);
 
     await expect(
       plugin.waitForData<{ count: number }>((data) => data.count === 2, {
@@ -153,6 +355,7 @@ describe("plugin readiness helpers", () => {
         timeoutMs: 50,
       }),
     ).resolves.toEqual({ count: 2 });
+    expect(attempts).toBe(3);
   });
 });
 
