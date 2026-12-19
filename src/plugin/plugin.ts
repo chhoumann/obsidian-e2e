@@ -22,6 +22,14 @@ import { createJsonFile } from "../vault/json-file";
 
 const MAX_TOGGLE_SENDS = 2;
 
+// Obsidian saves a plugin toggle through a debounced `requestSaveConfig` (about
+// one second in 1.15.1), so `community-plugins.json` and `core-plugins.json`
+// trail the live registries. Stopping or restarting Obsidian in that window
+// loses the toggle. `run()` writes a pending save now and cancels its timer; it
+// is a no-op when nothing is pending.
+const SAVE_PLUGIN_CONFIG_CODE =
+  "Promise.all([app.plugins.requestSaveConfig.run(),app.internalPlugins.requestSaveConfig.run()]).then(()=>true)";
+
 export function createPluginHandle(client: ObsidianClient, id: string): PluginHandle {
   async function resolveDataPath() {
     const vaultPath = await client.vaultPath();
@@ -71,6 +79,7 @@ export function createPluginHandle(client: ObsidianClient, id: string): PluginHa
       const flag = await readEnabledFlag(execOptions);
 
       if (flag === enabled) {
+        await client.dev.evalJsonAsync(SAVE_PLUGIN_CONFIG_CODE, execOptions);
         return;
       }
 

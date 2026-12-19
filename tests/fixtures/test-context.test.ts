@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test } from "vite-plus/test";
 
 import { createTestContext, withVaultSandbox } from "../../src";
 import { getClientInternals } from "../../src/core/internals";
+import { IDLE_PLUGIN_CONFIG_APP, evalInApp, isAsyncEvalCode } from "../helpers/eval-in-app";
 import { createExecResult, frameEvalPayload } from "../helpers/create-exec-result";
 import type { CommandTransport } from "../../src/core/types";
 import {
@@ -350,6 +351,14 @@ function createTransport(
     if (command === "eval") {
       const code = String(args.code ?? "");
       options.onEval?.(code);
+
+      if (isAsyncEvalCode(code)) {
+        return createExecResult(
+          request.bin,
+          request.argv,
+          `${evalInApp(code, IDLE_PLUGIN_CONFIG_APP)}\n`,
+        );
+      }
 
       if (options.failMarkerClear && code.includes("delete window.__obsidianE2ELock")) {
         throw new Error("marker clear failed");

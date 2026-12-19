@@ -4,7 +4,8 @@ import {
   ObsidianCommandTimeoutError,
 } from "../../src/core/errors";
 import type { CommandTransport } from "../../src/core/types";
-import { createExecResult, frameEvalPayload } from "./create-exec-result";
+import { createExecResult } from "./create-exec-result";
+import { evalInApp } from "./eval-in-app";
 
 export type CommandFault =
   | "connect-fail"
@@ -17,13 +18,18 @@ export interface FakePluginApp {
   readonly calls: string[];
   failNext(command: string, ...faults: CommandFault[]): void;
   isEnabled(): boolean;
+  /** The enabled state saved to `community-plugins.json`, which trails `isEnabled()`. */
+  isEnabledOnDisk(): boolean;
   transport: CommandTransport;
 }
 
 /**
  * A transport faithful to Obsidian 1.13's community plugin CLI handlers: a
  * toggle that is already in effect, or a reload of a disabled plugin, is
- * answered with an `Error: ...` reply on a zero exit code.
+ * answered with an `Error: ...` reply on a zero exit code. Like Obsidian 1.15.1,
+ * a toggle only requests a debounced save of `community-plugins.json`, which
+ * this fake never fires on its own: only `requestSaveConfig.run()` saves it.
+ * `eval` code runs for real against a stand-in `app`.
  */
 export function createFakePluginApp(options: {
   enabled?: boolean;
@@ -32,7 +38,30 @@ export function createFakePluginApp(options: {
 }): FakePluginApp {
   const { pluginId, vaultRoot } = options;
   let enabled = options.enabled ?? true;
+  let enabledOnDisk = enabled;
+  let savePending = false;
   const calls: string[] = [];
+  const requestSave = () => {
+    savePending = true;
+  };
+  const app = {
+    internalPlugins: { requestSaveConfig: { run: () => undefined } },
+    plugins: {
+      enabledPlugins: { has: (id: string) => enabled && id === pluginId },
+      get plugins() {
+        return enabled ? { [pluginId]: {} } : {};
+      },
+      requestSaveConfig: {
+        run: () => {
+          if (!savePending) return undefined;
+          savePending = false;
+          enabledOnDisk = enabled;
+          return Promise.resolve();
+        },
+      },
+    },
+  };
+
   const faults = new Map<string, CommandFault[]>();
 
   function run(command: string, args: Record<string, string>): string {
@@ -44,15 +73,17 @@ export function createFakePluginApp(options: {
       case "plugin:enable":
         if (enabled) return `Error: Plugin "${pluginId}" is already enabled.`;
         enabled = true;
+        requestSave();
         return `Enabled: ${pluginId}`;
       case "plugin:disable":
         if (!enabled) return `Error: Plugin "${pluginId}" is already disabled.`;
         enabled = false;
+        requestSave();
         return `Disabled: ${pluginId}`;
       case "plugin:reload":
         return enabled ? `Reloaded: ${pluginId}` : `Error: Plugin "${pluginId}" is not enabled.`;
       case "eval":
-        return frameEvalPayload(args.code ?? "", JSON.stringify({ ok: true, value: enabled }));
+        return evalInApp(args.code ?? "", app);
       default:
         throw new Error(`Unhandled fake command: ${command}`);
     }
@@ -116,6 +147,7 @@ export function createFakePluginApp(options: {
       faults.set(command, [...(faults.get(command) ?? []), ...nextFaults]);
     },
     isEnabled: () => enabled,
+    isEnabledOnDisk: () => enabledOnDisk,
     transport,
   };
 }

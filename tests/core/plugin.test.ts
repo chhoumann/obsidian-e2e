@@ -626,6 +626,28 @@ describe("plugin lifecycle under lost CLI replies", () => {
     expect(app.isEnabled()).toBe(true);
   });
 
+  test("disable resolves only after Obsidian saved the plugin list to disk", async () => {
+    const { app, plugin } = createLifecycleFixture(true);
+
+    await plugin.disable();
+
+    expect(app.isEnabled()).toBe(false);
+    expect(app.isEnabledOnDisk(), "community-plugins.json still lists the disabled plugin").toBe(
+      false,
+    );
+  });
+
+  test("enable resolves only after Obsidian saved the plugin list to disk", async () => {
+    const { app, plugin } = createLifecycleFixture(false);
+
+    await plugin.enable();
+
+    expect(app.isEnabled()).toBe(true);
+    expect(app.isEnabledOnDisk(), "community-plugins.json does not list the enabled plugin").toBe(
+      true,
+    );
+  });
+
   test("disable succeeds when Obsidian disabled the plugin but the reply was lost", async () => {
     const { app, plugin } = createLifecycleFixture(true);
     app.failNext("plugin:disable", "lose-reply");

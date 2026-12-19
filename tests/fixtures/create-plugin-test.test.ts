@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterAll, beforeAll, expect } from "vite-plus/test";
 
 import { createPluginTest } from "../../src/vitest";
+import { IDLE_PLUGIN_CONFIG_APP, evalInApp, isAsyncEvalCode } from "../helpers/eval-in-app";
 import { createExecResult } from "../helpers/create-exec-result";
 import { createTempDir } from "../helpers/create-temp-dir";
 import type { CommandTransport } from "../../src/core/types";
@@ -111,6 +112,14 @@ function createTransport(): CommandTransport {
     if (command === "plugin:disable") {
       enabled = false;
       return createExecResult(request.bin, request.argv, "");
+    }
+
+    if (command === "eval" && isAsyncEvalCode(args.code ?? "")) {
+      return createExecResult(
+        request.bin,
+        request.argv,
+        `${evalInApp(args.code ?? "", IDLE_PLUGIN_CONFIG_APP)}\n`,
+      );
     }
 
     throw new Error(`Unhandled transport request: ${request.argv.join(" ")}`);
