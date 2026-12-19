@@ -252,7 +252,7 @@ describe("vault lock", () => {
     });
 
     holder.release();
-    const holderReleased = await holder.nextEvent("released");
+    await holder.nextEvent("released");
     const waiterAcquired = await waiter.nextEvent("acquired", 5_000);
     await expectLockState(lockRoot, vaultPath, (state) => {
       expect(state).not.toBeNull();
@@ -261,11 +261,9 @@ describe("vault lock", () => {
     });
 
     waiter.release();
-    const waiterReleased = await waiter.nextEvent("released", 5_000);
+    await waiter.nextEvent("released", 5_000);
 
     expect(waiterAcquired.ownerId).not.toBe(holderAcquired.ownerId);
-    expect(waiterAcquired.acquiredAt).toBeGreaterThanOrEqual(holderReleased.releasedAt ?? 0);
-    expect(waiterReleased.releasedAt).toBeGreaterThanOrEqual(waiterAcquired.acquiredAt ?? 0);
 
     await expect(holder.exit).resolves.toMatchObject({ code: 0, signal: null });
     await expect(waiter.exit).resolves.toMatchObject({ code: 0, signal: null });
@@ -487,11 +485,10 @@ describe("vault lock", () => {
     expect(midState?.metadata.ownerId).toBe(firstWinner.event.ownerId);
 
     firstWinner.handle.release();
-    const firstReleased = await firstWinner.handle.nextEvent("released", 5_000);
+    await firstWinner.handle.nextEvent("released", 5_000);
     const secondWinner = await firstWinner.otherAcquired;
 
     expect(secondWinner.ownerId).not.toBe(firstWinner.event.ownerId);
-    expect(secondWinner.acquiredAt).toBeGreaterThanOrEqual(firstReleased.releasedAt ?? 0);
 
     firstWinner.other.release();
     await firstWinner.other.nextEvent("released", 5_000);

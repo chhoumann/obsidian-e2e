@@ -1,5 +1,7 @@
 import process from "node:process";
 import { once } from "node:events";
+import { mkdirSync, rmdirSync } from "node:fs";
+import path from "node:path";
 
 const vaultLockModulePath = new URL("../../src/fixtures/vault-lock.ts", import.meta.url);
 const { acquireVaultRunLock } = await import(vaultLockModulePath.href);
@@ -24,6 +26,7 @@ if (!mode || !lockRoot || !vaultPath) {
       startedAt: Date.now(),
       type: "attempting",
     });
+    const activeHolder = path.join(lockRoot, "active-holder");
     const lock = await acquireVaultRunLock({
       heartbeatMs: 50,
       lockRoot,
@@ -33,6 +36,19 @@ if (!mode || !lockRoot || !vaultPath) {
       vaultName: "dev",
       vaultPath,
     });
+
+    // An overlapping holder fails this atomic mkdir, so exclusivity is checked
+    // without comparing clocks. It lives outside the lock dir that release() renames.
+    if (mode === "hold") {
+      try {
+        mkdirSync(activeHolder);
+      } catch (error) {
+        if (error instanceof Error && "code" in error && error.code === "EEXIST") {
+          throw new Error("Overlapping vault lock holders", { cause: error });
+        }
+        throw error;
+      }
+    }
 
     await writeEvent({
       acquiredAt: Date.now(),
@@ -48,6 +64,7 @@ if (!mode || !lockRoot || !vaultPath) {
     if (mode === "hold") {
       process.stdin.resume();
       await Promise.race([once(process.stdin, "data"), once(process.stdin, "end")]);
+      rmdirSync(activeHolder);
     }
 
     await lock.release();
