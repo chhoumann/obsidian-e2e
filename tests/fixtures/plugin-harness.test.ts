@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vite-plus/test";
 
 import { createPluginHarnessSession } from "../../src/fixtures/plugin-harness";
 import type { CreatePluginHarnessOptions } from "../../src/fixtures/plugin-harness";
+import { IDLE_PLUGIN_CONFIG_APP, evalInApp, isAsyncEvalCode } from "../helpers/eval-in-app";
 import { createExecResult, frameEvalPayload } from "../helpers/create-exec-result";
 import { cleanupTempDirectories, createTempDir } from "../helpers/create-temp-dir";
 import { ObsidianCommandError, ObsidianCommandTimeoutError } from "../../src/core/errors";
@@ -115,6 +116,14 @@ async function createHarnessFixture(): Promise<HarnessFixture> {
 
     if (command === "eval") {
       const code = args.code ?? "";
+
+      if (isAsyncEvalCode(code)) {
+        return createExecResult(
+          request.bin,
+          request.argv,
+          `${evalInApp(code, IDLE_PLUGIN_CONFIG_APP)}\n`,
+        );
+      }
 
       if (code.includes("delete window.__obsidianE2ELock")) {
         if (throwOnMarkerClear) {

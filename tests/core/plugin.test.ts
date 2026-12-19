@@ -626,6 +626,48 @@ describe("plugin lifecycle under lost CLI replies", () => {
     expect(app.isEnabled()).toBe(true);
   });
 
+  test("disable resolves only after Obsidian saved the plugin list to disk", async () => {
+    const { app, plugin } = createLifecycleFixture(true);
+
+    await plugin.disable();
+
+    expect(app.isEnabled()).toBe(false);
+    expect(app.isEnabledOnDisk(), "community-plugins.json still lists the disabled plugin").toBe(
+      false,
+    );
+  });
+
+  test("enable resolves only after Obsidian saved the plugin list to disk", async () => {
+    const { app, plugin } = createLifecycleFixture(false);
+
+    await plugin.enable();
+
+    expect(app.isEnabled()).toBe(true);
+    expect(app.isEnabledOnDisk(), "community-plugins.json does not list the enabled plugin").toBe(
+      true,
+    );
+  });
+
+  test.each([
+    { action: "disable", enabled: true },
+    { action: "enable", enabled: false },
+  ] as const)(
+    "$action waits for a plugin-list write that is already in flight",
+    async ({ action, enabled }) => {
+      const { app, plugin } = createLifecycleFixture(enabled);
+      // The save timer fires right after the toggle, so the write is already in
+      // the adapter queue, with nothing left for `requestSaveConfig.run()`.
+      app.slowWrites(300);
+
+      await plugin[action]();
+
+      expect(
+        app.isEnabledOnDisk(),
+        `${action} resolved while community-plugins.json was still being written`,
+      ).toBe(!enabled);
+    },
+  );
+
   test("disable succeeds when Obsidian disabled the plugin but the reply was lost", async () => {
     const { app, plugin } = createLifecycleFixture(true);
     app.failNext("plugin:disable", "lose-reply");

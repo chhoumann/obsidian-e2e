@@ -1153,7 +1153,9 @@ test("waits for generated content and plugin state", async ({ obsidian, sandbox,
 from Obsidian instead of trusting the CLI reply. If the reply is lost but the
 toggle took effect, they resolve. If the request never reached Obsidian, they
 send it once more. If Obsidian answers but the flag did not change (for example
-`Failed to enable`), they throw `ObsidianCommandError`. `plugin.reload()` on a
+`Failed to enable`), they throw `ObsidianCommandError`. They resolve only after
+Obsidian has saved the plugin list (`community-plugins.json`), so stopping or
+restarting Obsidian right after a toggle keeps it. `plugin.reload()` on a
 disabled plugin enables it, which loads the plugin's `main.js` from disk. Any
 other `Error:` reply to a reload throws `ObsidianCommandError`.
 
