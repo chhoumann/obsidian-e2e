@@ -648,6 +648,26 @@ describe("plugin lifecycle under lost CLI replies", () => {
     );
   });
 
+  test.each([
+    { action: "disable", enabled: true },
+    { action: "enable", enabled: false },
+  ] as const)(
+    "$action waits for a plugin-list write that is already in flight",
+    async ({ action, enabled }) => {
+      const { app, plugin } = createLifecycleFixture(enabled);
+      // The save timer fires right after the toggle, so the write is already in
+      // the adapter queue, with nothing left for `requestSaveConfig.run()`.
+      app.slowWrites(300);
+
+      await plugin[action]();
+
+      expect(
+        app.isEnabledOnDisk(),
+        `${action} resolved while community-plugins.json was still being written`,
+      ).toBe(!enabled);
+    },
+  );
+
   test("disable succeeds when Obsidian disabled the plugin but the reply was lost", async () => {
     const { app, plugin } = createLifecycleFixture(true);
     app.failNext("plugin:disable", "lose-reply");

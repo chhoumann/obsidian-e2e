@@ -4,6 +4,8 @@ import {
   ObsidianCommandTimeoutError,
 } from "../../src/core/errors";
 import type { CommandTransport } from "../../src/core/types";
+import { setTimeout as sleep } from "node:timers/promises";
+
 import { createExecResult } from "./create-exec-result";
 import { evalInApp } from "./eval-in-app";
 
@@ -17,6 +19,11 @@ export type CommandFault =
 export interface FakePluginApp {
   readonly calls: string[];
   failNext(command: string, ...faults: CommandFault[]): void;
+  /**
+   * From now on a requested save fires its timer at once, and its write takes
+   * `ms` to reach disk, like a slow disk.
+   */
+  slowWrites(ms: number): void;
   isEnabled(): boolean;
   /** The enabled state saved to `community-plugins.json`, which trails `isEnabled()`. */
   isEnabledOnDisk(): boolean;
@@ -26,10 +33,12 @@ export interface FakePluginApp {
 /**
  * A transport faithful to Obsidian 1.13's community plugin CLI handlers: a
  * toggle that is already in effect, or a reload of a disabled plugin, is
- * answered with an `Error: ...` reply on a zero exit code. Like Obsidian 1.15.1,
- * a toggle only requests a debounced save of `community-plugins.json`, which
- * this fake never fires on its own: only `requestSaveConfig.run()` saves it.
- * `eval` code runs for real against a stand-in `app`.
+ * answered with an `Error: ...` reply on a zero exit code. Like Obsidian
+ * 1.13-1.15, a toggle only requests a debounced save of `community-plugins.json`,
+ * and every write and `exists()` runs in order through one adapter queue. The
+ * save timer never fires on its own unless {@link FakePluginApp.slowWrites} is
+ * on; `requestSaveConfig.run()` saves a pending request. `eval` code runs for
+ * real against a stand-in `app`.
  */
 export function createFakePluginApp(options: {
   enabled?: boolean;
@@ -40,8 +49,26 @@ export function createFakePluginApp(options: {
   let enabled = options.enabled ?? true;
   let enabledOnDisk = enabled;
   let savePending = false;
+  let writeDelayMs: number | null = null;
+  let adapterQueue = Promise.resolve();
   const calls: string[] = [];
+  const enqueue = (operation: () => Promise<void> | void) => {
+    adapterQueue = adapterQueue.then(operation);
+    return adapterQueue;
+  };
+  // saveConfig snapshots the enabled list, then queues the write.
+  const saveConfig = () => {
+    const snapshot = enabled;
+    return enqueue(async () => {
+      if (writeDelayMs !== null) await sleep(writeDelayMs);
+      enabledOnDisk = snapshot;
+    });
+  };
   const requestSave = () => {
+    if (writeDelayMs !== null) {
+      void saveConfig();
+      return;
+    }
     savePending = true;
   };
   const app = {
@@ -55,10 +82,13 @@ export function createFakePluginApp(options: {
         run: () => {
           if (!savePending) return undefined;
           savePending = false;
-          enabledOnDisk = enabled;
-          return Promise.resolve();
+          return saveConfig();
         },
       },
+    },
+    vault: {
+      adapter: { exists: () => enqueue(() => {}).then(() => true) },
+      configDir: ".obsidian",
     },
   };
 
@@ -148,6 +178,9 @@ export function createFakePluginApp(options: {
     },
     isEnabled: () => enabled,
     isEnabledOnDisk: () => enabledOnDisk,
+    slowWrites(ms) {
+      writeDelayMs = ms;
+    },
     transport,
   };
 }
