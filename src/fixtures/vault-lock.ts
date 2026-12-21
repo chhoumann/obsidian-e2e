@@ -89,6 +89,8 @@ export async function acquireVaultRunLock(
     return createVaultRunLockHandle(heldLock);
   }
 
+  // Removed on success and failure alike: a settled entry left in the map
+  // would make the join loop above spin forever.
   const acquisition = acquireLockDir(lockDir, options).finally(() => {
     pendingAcquisitions.delete(lockDir);
   });

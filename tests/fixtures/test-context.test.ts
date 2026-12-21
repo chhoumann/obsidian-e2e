@@ -262,6 +262,37 @@ describe("test context", () => {
     expect(readdirSync(lockRoot)).toHaveLength(0);
   });
 
+  test("setup failure after publishing the marker clears it, releases the lock, and surfaces the setup error", async () => {
+    const vaultRoot = await createVaultRoot("obsidian-e2e-context-setup-failure-");
+    const lockRoot = await createVaultRoot("obsidian-e2e-context-setup-lock-");
+    // A file where the sandbox root directory belongs makes sandbox creation fail.
+    await fs.writeFile(path.join(vaultRoot, "__obsidian_e2e__"), "not a directory");
+    let markerPublished = false;
+    let markerCleared = false;
+
+    await expect(
+      createTestContext({
+        sharedVaultLock: { lockRoot },
+        testName: "Setup failure",
+        transport: createTransport(vaultRoot, [], {
+          onEval(code) {
+            if (code.includes("window.__obsidianE2ELock = lock")) {
+              markerPublished = true;
+            }
+            if (code.includes("delete window.__obsidianE2ELock")) {
+              markerCleared = true;
+            }
+          },
+        }),
+        vault: "dev",
+      }),
+    ).rejects.toMatchObject({ code: "ENOTDIR" });
+
+    expect(markerPublished).toBe(true);
+    expect(markerCleared).toBe(true);
+    expect(readdirSync(lockRoot)).toHaveLength(0);
+  });
+
   test("withVaultSandbox preserves both test body and cleanup failures when both throw", async () => {
     const vaultRoot = await createVaultRoot("obsidian-e2e-context-both-fail-");
 
