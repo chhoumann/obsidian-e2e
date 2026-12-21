@@ -117,6 +117,31 @@ describe("vault lock", () => {
     await expect(fs.access(firstLock.lockDir)).rejects.toThrow();
   });
 
+  test("overlapping acquisitions within one process share one lease instead of contending", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-");
+    const options = {
+      heartbeatMs: 10_000,
+      lockRoot,
+      onBusy: "fail" as const,
+      vaultName: "dev",
+      vaultPath: "/tmp/dev-vault",
+    };
+
+    // Neither call awaits the other: both are in flight before either holds the lock.
+    const [firstLock, secondLock] = await Promise.all([
+      acquireVaultRunLock(options),
+      acquireVaultRunLock(options),
+    ]);
+
+    expect(secondLock.metadata.ownerId).toBe(firstLock.metadata.ownerId);
+
+    await firstLock.release();
+    await expect(fs.access(firstLock.lockDir)).resolves.toBeUndefined();
+
+    await secondLock.release();
+    await expect(fs.access(firstLock.lockDir)).rejects.toThrow();
+  });
+
   test("steals a stale shared vault lock", async () => {
     const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-");
     const staleVaultPath = "/tmp/stale-vault";
