@@ -4,7 +4,8 @@ import { mkdirSync, rmdirSync } from "node:fs";
 import path from "node:path";
 
 const vaultLockModulePath = new URL("../../src/fixtures/vault-lock.ts", import.meta.url);
-const { acquireVaultRunLock } = await import(vaultLockModulePath.href);
+const { acquireVaultRunLock, vaultLockEvents }: typeof import("../../src/fixtures/vault-lock") =
+  await import(vaultLockModulePath.href);
 
 type VaultLockChildMode = "crash-after-acquire" | "hold";
 
@@ -21,10 +22,8 @@ if (!mode || !lockRoot || !vaultPath) {
 } else {
   try {
     const staleMs = staleMsArg ? Number(staleMsArg) : undefined;
-    await writeEvent({
-      pid: process.pid,
-      startedAt: Date.now(),
-      type: "attempting",
+    vaultLockEvents.once("waited", (ownerId) => {
+      void writeEvent({ ownerId, type: "waited" });
     });
     const activeHolder = path.join(lockRoot, "active-holder");
     const lock = await acquireVaultRunLock({
@@ -81,14 +80,13 @@ if (!mode || !lockRoot || !vaultPath) {
   }
 }
 
-interface VaultLockChildEvent {
+export interface VaultLockChildEvent {
   acquiredAt?: number;
   message?: string;
   ownerId?: string;
   pid?: number;
   releasedAt?: number;
-  startedAt?: number;
-  type: "acquired" | "attempting" | "error" | "released";
+  type: "acquired" | "error" | "released" | "waited";
 }
 
 async function writeEvent(event: VaultLockChildEvent): Promise<void> {
