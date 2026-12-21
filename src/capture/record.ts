@@ -65,7 +65,7 @@ export interface RecordingResult extends MediaInfo {
 }
 
 /** Largest gap between consecutive frame timestamps (and from start/stop). */
-export function maxFrameGap(timestamps: number[], start: number, stop: number): number {
+function maxFrameGap(timestamps: number[], start: number, stop: number): number {
   const points = [start, ...timestamps, stop];
   let max = 0;
   for (let i = 1; i < points.length; i += 1) max = Math.max(max, points[i]! - points[i - 1]!);

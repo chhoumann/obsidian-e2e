@@ -9,7 +9,7 @@ import {
   getFailureArtifactConfig,
   getFailureArtifactDirectory,
 } from "../../src/artifacts/failure-artifacts";
-import { createPluginHandle } from "../../src/core/plugin";
+import { createPluginHandle } from "../../src/plugin/plugin";
 import {
   registerFailureArtifacts,
   registerPluginFailureArtifacts,

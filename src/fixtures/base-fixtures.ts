@@ -5,11 +5,9 @@ import type { ObsidianClient, VaultApi } from "../core/types";
 import { createVaultApi } from "../vault/vault";
 import { captureOnTestFailure } from "./failure-artifacts";
 import { TeardownStack } from "./teardown-stack";
-import { createInternalTestContext, DEFAULT_SANDBOX_ROOT } from "./test-context";
+import { createInternalTestContext } from "./test-context";
 import type { CreateObsidianTestOptions, TestContext as ObsidianTestContext } from "./types";
 import { acquireVaultRunLock, clearVaultRunLockMarker, type VaultRunLock } from "./vault-lock";
-
-export { DEFAULT_SANDBOX_ROOT };
 
 export interface BaseFixtureState {
   _testContext: ObsidianTestContext;

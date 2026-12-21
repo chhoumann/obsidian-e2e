@@ -48,7 +48,7 @@ export interface AndroidCliDependencies {
 }
 
 /** Resolve the shared android options from parsed flags; mirrors the desktop naming. */
-export function resolveAndroidOptions(
+function resolveAndroidOptions(
   parsed: ParsedArgs,
   config: ResolvedRunnerConfig,
   cwd: string,
@@ -68,10 +68,7 @@ export function resolveAndroidOptions(
 }
 
 /** Render the `--print-env` exports for an android instance. */
-export function androidShellExports(
-  result: AndroidEnsureResult,
-  config: ResolvedRunnerConfig,
-): string {
+function androidShellExports(result: AndroidEnsureResult, config: ResolvedRunnerConfig): string {
   const exports: ShellExport[] = [
     { name: "OBSIDIAN_E2E_ANDROID_SERIAL", value: result.serial },
     { name: "OBSIDIAN_E2E_ANDROID_CDP_PORT", value: String(result.cdpPort) },

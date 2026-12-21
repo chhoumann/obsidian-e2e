@@ -9,7 +9,7 @@ import { TeardownStack } from "./teardown-stack";
 import { acquireVaultRunLock, clearVaultRunLockMarker, type VaultRunLock } from "./vault-lock";
 import type { CreateObsidianTestOptions, PluginSessionOptions, TestContext } from "./types";
 
-export const DEFAULT_SANDBOX_ROOT = "__obsidian_e2e__";
+const DEFAULT_SANDBOX_ROOT = "__obsidian_e2e__";
 
 interface CreateInternalTestContextOptions extends CreateObsidianTestOptions {
   beforeSandbox?: (obsidian: ObsidianClient) => Promise<void> | void;

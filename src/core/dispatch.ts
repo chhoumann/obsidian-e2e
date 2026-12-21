@@ -233,7 +233,7 @@ export function buildDispatchShimCode(installId: string): string {
 }
 
 /** Pure read; safe to repeat after any lost or failed reply. */
-export function buildDispatchPollCode(nonce: string): string {
+function buildDispatchPollCode(nonce: string): string {
   return [
     "(()=>{",
     `const shim=globalThis.${DISPATCH_REGISTRY};`,
@@ -245,24 +245,7 @@ export function buildDispatchPollCode(nonce: string): string {
   ].join("");
 }
 
-export function buildDispatchPayload(
-  installId: string,
-  nonce: string,
-  command: string,
-  args: Record<string, ObsidianArg>,
-  ttlMs: number,
-  graceMs: number,
-): string {
-  return buildDispatchArgvPayload(
-    installId,
-    nonce,
-    [command, ...buildArgTokens(args)],
-    ttlMs,
-    graceMs,
-  );
-}
-
-export function buildDispatchArgvPayload(
+function buildDispatchArgvPayload(
   installId: string,
   nonce: string,
   commandArgv: readonly string[],
@@ -296,7 +279,7 @@ export function dispatchPollDelayMs(completedPolls: number): number {
  * non-envelope reply (e.g. a frame-disposal error delivered by the main
  * process) leaves the dispatch's fate unknown.
  */
-export function isDispatchVerbNotFound(stdout: string): boolean {
+function isDispatchVerbNotFound(stdout: string): boolean {
   return stdout.includes(`"${DISPATCH_COMMAND}" not found`);
 }
 

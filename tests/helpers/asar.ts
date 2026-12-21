@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { createTempDir } from "./create-temp-dir";
 
-export function u32(value: number): Buffer {
+function u32(value: number): Buffer {
   const buffer = Buffer.alloc(4);
   buffer.writeUInt32LE(value, 0);
   return buffer;

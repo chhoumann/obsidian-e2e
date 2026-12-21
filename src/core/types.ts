@@ -1,6 +1,6 @@
 export type ObsidianArg = boolean | number | string | null | undefined;
 
-export type FrontmatterValue =
+type FrontmatterValue =
   | boolean
   | number
   | string
@@ -132,7 +132,7 @@ export interface PluginReloadOptions extends ExecOptions {
   waitUntilReady?: boolean;
 }
 
-export interface PluginPatchDataOptions<T> extends PluginReloadOptions {
+interface PluginPatchDataOptions<T> extends PluginReloadOptions {
   patch?: JsonFileUpdater<T>;
 }
 
@@ -367,7 +367,7 @@ export interface CreateObsidianClientOptions {
   vault: string;
 }
 
-export interface DeleteOptions {
+interface DeleteOptions {
   permanent?: boolean;
 }
 

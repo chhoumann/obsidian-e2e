@@ -18,7 +18,7 @@ export type ReadyProbe =
  * {@link loadRunnerConfig}. The AVD itself is a prerequisite the runner never
  * creates (a one-time `sdkmanager`/`avdmanager` setup per machine).
  */
-export interface AndroidConfig {
+interface AndroidConfig {
   avd: string;
   /** Path to the Obsidian Android APK; only needed until the app is installed on the AVD. */
   apk?: string;
@@ -156,11 +156,11 @@ export interface CollectInstanceOptions {
 }
 
 export type KillFunction = (pid: number, signal: NodeJS.Signals | 0) => void;
-export type RunPsFunction = () => Promise<string>;
-export type RemoveDirFunction = (dir: string) => Promise<void>;
-export type ReadFileFunction = (file: string) => Promise<string>;
-export type ExistsFunction = (target: string) => Promise<boolean>;
-export type ReadDirFunction = (dir: string) => Promise<Dirent[]>;
+type RunPsFunction = () => Promise<string>;
+type RemoveDirFunction = (dir: string) => Promise<void>;
+type ReadFileFunction = (file: string) => Promise<string>;
+type ExistsFunction = (target: string) => Promise<boolean>;
+type ReadDirFunction = (dir: string) => Promise<Dirent[]>;
 
 export interface StopOptions {
   dryRun?: boolean;

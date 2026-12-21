@@ -2,7 +2,6 @@ import { access, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type {
-  DeleteOptions,
   JsonFile,
   ObsidianClient,
   VaultApi,
@@ -20,16 +19,12 @@ export function createVaultApi(options: CreateVaultApiOptions): VaultApi {
   const scopeRoot = normalizeScope(options.root);
 
   return {
-    async delete(targetPath, deleteOptions: DeleteOptions = {}) {
+    async delete(targetPath) {
       const resolvedPath = await resolveFilesystemPath(options.obsidian, scopeRoot, targetPath);
       await rm(resolvedPath, {
         force: true,
         recursive: true,
       });
-
-      if (deleteOptions.permanent === false) {
-        return;
-      }
     },
     async exists(targetPath) {
       const resolvedPath = await resolveFilesystemPath(options.obsidian, scopeRoot, targetPath);
