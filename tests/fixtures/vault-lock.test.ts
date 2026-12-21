@@ -117,6 +117,71 @@ describe("vault lock", () => {
     await expect(fs.access(firstLock.lockDir)).rejects.toThrow();
   });
 
+  test("overlapping acquisitions within one process share one lease instead of contending", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-");
+    const options = {
+      heartbeatMs: 10_000,
+      lockRoot,
+      onBusy: "fail" as const,
+      vaultName: "dev",
+      vaultPath: "/tmp/dev-vault",
+    };
+
+    // Neither call awaits the other: both are in flight before either holds the lock.
+    const [firstLock, secondLock] = await Promise.all([
+      acquireVaultRunLock(options),
+      acquireVaultRunLock(options),
+    ]);
+
+    expect(secondLock.metadata.ownerId).toBe(firstLock.metadata.ownerId);
+
+    await firstLock.release();
+    await expect(fs.access(firstLock.lockDir)).resolves.toBeUndefined();
+
+    await secondLock.release();
+    await expect(fs.access(firstLock.lockDir)).rejects.toThrow();
+  });
+
+  test("a failed in-flight acquisition rejects every overlapping caller and leaves later acquisitions unblocked", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-");
+    const vaultPath = "/tmp/dev-vault";
+    const lockDir = path.join(
+      lockRoot,
+      createHash("sha256").update(path.resolve(vaultPath)).digest("hex"),
+    );
+    await fs.mkdir(lockDir, { recursive: true });
+    await fs.writeFile(
+      path.join(lockDir, "lock.json"),
+      JSON.stringify({ heartbeatAt: Date.now(), ownerId: "other-owner", pid: 12345 }),
+      "utf8",
+    );
+    const options = {
+      heartbeatMs: 10_000,
+      lockRoot,
+      onBusy: "fail" as const,
+      vaultName: "dev",
+      vaultPath,
+    };
+
+    const results = await Promise.allSettled([
+      acquireVaultRunLock(options),
+      acquireVaultRunLock(options),
+    ]);
+
+    expect(results.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+    for (const result of results) {
+      expect((result as PromiseRejectedResult).reason).toBeInstanceOf(Error);
+      expect(((result as PromiseRejectedResult).reason as Error).message).toMatch(/other-owner/);
+    }
+
+    // The failed attempt must not linger as an in-flight acquisition for new callers to join.
+    await fs.rm(lockDir, { force: true, recursive: true });
+    const lock = await acquireVaultRunLock(options);
+    expect(lock.metadata.ownerId).not.toBe("other-owner");
+    await lock.release();
+    await expect(fs.access(lockDir)).rejects.toThrow();
+  });
+
   test("steals a stale shared vault lock", async () => {
     const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-");
     const staleVaultPath = "/tmp/stale-vault";

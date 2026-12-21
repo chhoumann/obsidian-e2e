@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, test } from "vite-plus/test";
 
 import "../src/matchers";
-import { createPluginHandle } from "../src/core/plugin";
+import { createPluginHandle } from "../src/plugin/plugin";
 import type {
   MetadataFileCache,
   NoteFrontmatter,

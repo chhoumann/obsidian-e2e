@@ -3,7 +3,7 @@ import process from "node:process";
 
 export const DEFAULT_XVFB_SCREEN = "3840x3200x24";
 /** Set in the app's environment when it runs on a private Xvfb display. */
-export const DEDICATED_DISPLAY_ENV = "OBSIDIAN_E2E_CAPTURE_XVFB";
+const DEDICATED_DISPLAY_ENV = "OBSIDIAN_E2E_CAPTURE_XVFB";
 
 export interface LaunchCommand {
   file: string;

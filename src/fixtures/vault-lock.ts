@@ -15,6 +15,7 @@ const DEFAULT_LOCK_ROOT = path.join(os.tmpdir(), "obsidian-e2e-locks");
 const LOCK_METADATA_FILE = "lock.json";
 const APP_LOCK_KEY = "__obsidianE2ELock";
 const heldLocks = new Map<string, HeldVaultRunLock>();
+const pendingAcquisitions = new Map<string, Promise<HeldVaultRunLock>>();
 
 export const vaultLockEvents: EventEmitter<{ waited: [ownerId: string] }> = new EventEmitter();
 
@@ -61,16 +62,26 @@ interface HeldVaultRunLock {
   released: boolean;
 }
 
-export async function acquireVaultRunLock({
-  heartbeatMs = DEFAULT_HEARTBEAT_MS,
-  lockRoot = DEFAULT_LOCK_ROOT,
-  onBusy = "wait",
-  staleMs = DEFAULT_STALE_MS,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
-  vaultName,
-  vaultPath,
-}: AcquireVaultRunLockOptions): Promise<VaultRunLock> {
-  const lockDir = path.join(lockRoot, createVaultLockKey(vaultPath));
+export async function acquireVaultRunLock(
+  options: AcquireVaultRunLockOptions,
+): Promise<VaultRunLock> {
+  const lockDir = path.join(
+    options.lockRoot ?? DEFAULT_LOCK_ROOT,
+    createVaultLockKey(options.vaultPath),
+  );
+
+  // The lock is reentrant within one process, including for callers that
+  // overlap an acquisition still in flight (for example two fixture APIs on
+  // one vault under `describe.concurrent`): they join it rather than contend
+  // against their own process's lease.
+  for (
+    let pending = pendingAcquisitions.get(lockDir);
+    pending;
+    pending = pendingAcquisitions.get(lockDir)
+  ) {
+    await pending.catch(() => {});
+  }
+
   const heldLock = heldLocks.get(lockDir);
 
   if (heldLock && !heldLock.released) {
@@ -78,6 +89,28 @@ export async function acquireVaultRunLock({
     return createVaultRunLockHandle(heldLock);
   }
 
+  // Removed on success and failure alike: a settled entry left in the map
+  // would make the join loop above spin forever.
+  const acquisition = acquireLockDir(lockDir, options).finally(() => {
+    pendingAcquisitions.delete(lockDir);
+  });
+  pendingAcquisitions.set(lockDir, acquisition);
+
+  return createVaultRunLockHandle(await acquisition);
+}
+
+async function acquireLockDir(
+  lockDir: string,
+  {
+    heartbeatMs = DEFAULT_HEARTBEAT_MS,
+    lockRoot = DEFAULT_LOCK_ROOT,
+    onBusy = "wait",
+    staleMs = DEFAULT_STALE_MS,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    vaultName,
+    vaultPath,
+  }: AcquireVaultRunLockOptions,
+): Promise<HeldVaultRunLock> {
   const ownerId = randomUUID();
   const metadataPath = path.join(lockDir, LOCK_METADATA_FILE);
   const now = Date.now();
@@ -180,7 +213,7 @@ export async function acquireVaultRunLock({
   nextHeldLock.heartbeat = heartbeat;
 
   heldLocks.set(lockDir, nextHeldLock);
-  return createVaultRunLockHandle(nextHeldLock);
+  return nextHeldLock;
 }
 
 export async function clearVaultRunLockMarker(obsidian: ObsidianClient): Promise<void> {

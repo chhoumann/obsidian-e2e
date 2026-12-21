@@ -9,12 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { createExecResult } from "./create-exec-result";
 import { evalInApp } from "./eval-in-app";
 
-export type CommandFault =
-  | "connect-fail"
-  | "lose-reply"
-  | "lose-request"
-  | "refuse"
-  | "still-pending";
+type CommandFault = "connect-fail" | "lose-reply" | "lose-request" | "refuse" | "still-pending";
 
 export interface FakePluginApp {
   readonly calls: string[];

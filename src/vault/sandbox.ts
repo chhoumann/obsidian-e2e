@@ -36,7 +36,7 @@ export async function createSandboxApi(options: CreateSandboxApiOptions): Promis
   return {
     ...vault,
     async cleanup() {
-      await vault.delete(".", { permanent: true });
+      await vault.delete(".");
     },
     path(...segments: string[]) {
       return sandboxPath(...segments);

@@ -220,7 +220,7 @@ export async function appUid(target: AdbTarget, deps: AdbDependencies): Promise<
 }
 
 /** The pid of the running Obsidian app, or null. */
-export async function appPid(target: AdbTarget, deps: AdbDependencies): Promise<string | null> {
+async function appPid(target: AdbTarget, deps: AdbDependencies): Promise<string | null> {
   const pid = await adbShell(target, `pidof ${OBSIDIAN_PACKAGE}`, deps).catch(() => "");
   return /^\d+$/.test(pid) ? pid : null;
 }

@@ -1,5 +1,5 @@
 import { attachClientInternals, createRestoreManager } from "../../src/core/internals";
-import { createPluginHandle } from "../../src/core/plugin";
+import { createPluginHandle } from "../../src/plugin/plugin";
 import type {
   DevConsoleMessage,
   DevDiagnostics,
