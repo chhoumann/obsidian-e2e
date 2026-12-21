@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="510" viewBox="0 0 520 510">
+  <title>How obsidian-e2e runs a test</title>
+  <desc>A Vitest test drives a private instance for each worktree. The instance has an isolated vault with your plugin build, opened in a live Obsidian app through its CLI, on Xvfb when Linux has no display. Tests then assert on the DOM, vault files and CDP screenshots.</desc>
+  <rect x="61" y="117" width="398" height="244" rx="20" fill="#161B22" stroke="#909BA6" stroke-width="2" stroke-dasharray="7 7"/>
+  <g fill="none" stroke="#909BA6" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M260 82V106m-7 -7 7 7 7 -7"/>
+    <path d="M260 239V265m-7 -7 7 7 7 -7"/>
+    <path d="M260 372V434m-7 -7 7 7 7 -7"/>
+    <path d="M260 380A18 18 0 0 1 242 398H106A18 18 0 0 0 88 416V434m-7 -7 7 7 7 -7 M260 380A18 18 0 0 0 278 398H414A18 18 0 0 1 432 416V434m-7 -7 7 7 7 -7"/>
+  </g>
+  <g font-family="Inter, Arial, sans-serif" font-size="20" text-anchor="middle" fill="#F1F4F7">
+    <text x="260" y="32" font-size="27" font-weight="600">Vitest test</text>
+    <text x="260" y="62" fill="#ABB5C1">obsidian, plugin, sandbox</text>
+    <text x="260" y="152" font-size="18" fill="#ABB5C1">One private instance per worktree</text>
+    <text x="260" y="195" font-size="25" font-weight="600">Isolated vault</text>
+    <text x="260" y="224" fill="#ABB5C1">with your plugin build</text>
+    <text x="260" y="303" font-size="25" font-weight="600">Live Obsidian app</text>
+    <text x="260" y="332" fill="#ABB5C1">Obsidian CLI, Xvfb on Linux</text>
+    <g fill="#FF9B62" font-size="24" font-weight="600">
+      <text x="88" y="471">DOM</text>
+      <text x="260" y="471">Vault files</text>
+      <text x="432" y="471">Screenshots</text>
+    </g>
+    <g fill="#ABB5C1" font-size="18">
+      <text x="88" y="498">and app state</text>
+      <text x="260" y="498">and metadata</text>
+      <text x="432" y="498">over CDP</text>
+    </g>
+  </g>
+</svg>
