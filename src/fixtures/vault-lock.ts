@@ -2,6 +2,7 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 
 import type { ObsidianClient } from "../core/types";
 import type { SharedVaultLockOptions } from "./types";
@@ -14,6 +15,8 @@ const DEFAULT_LOCK_ROOT = path.join(os.tmpdir(), "obsidian-e2e-locks");
 const LOCK_METADATA_FILE = "lock.json";
 const APP_LOCK_KEY = "__obsidianE2ELock";
 const heldLocks = new Map<string, HeldVaultRunLock>();
+
+export const vaultLockEvents: EventEmitter<{ waited: [ownerId: string] }> = new EventEmitter();
 
 export interface VaultRunLockMetadata {
   acquiredAt: number;
@@ -145,6 +148,9 @@ export async function acquireVaultRunLock({
       }
 
       await sleep(Math.min(DEFAULT_WAIT_INTERVAL_MS, heartbeatMs));
+      if (!currentLock.isStale && currentLock.metadata.ownerId) {
+        vaultLockEvents.emit("waited", currentLock.metadata.ownerId);
+      }
     }
   }
 

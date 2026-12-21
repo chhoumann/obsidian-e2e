@@ -21,17 +21,18 @@ import {
   createTempDir as createTrackedTempDir,
 } from "../helpers/create-temp-dir";
 import { createStubObsidianClient } from "../helpers/stub-obsidian-client";
+import type { VaultLockChildEvent } from "../helpers/vault-lock-child";
 
 const tempDirectories: string[] = [];
-const childProcesses = new Set<ChildProcessWithoutNullStreams>();
+const childProcesses: VaultLockChildHandle[] = [];
 
 afterEach(async () => {
-  for (const child of childProcesses) {
+  for (const { child } of childProcesses) {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGKILL");
     }
   }
-  childProcesses.clear();
+  await Promise.all(childProcesses.splice(0).map(({ exit }) => exit));
   await cleanupTempDirectories(tempDirectories);
 });
 
@@ -235,29 +236,22 @@ describe("vault lock", () => {
     const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-");
     const vaultPath = "/tmp/dev-vault";
     const holder = spawnVaultLockChild("hold", lockRoot, vaultPath);
-    await holder.nextEvent("attempting");
     const holderAcquired = await holder.nextEvent("acquired");
-    await expectLockState(lockRoot, vaultPath, (state) => {
-      expect(state).not.toBeNull();
-      expect(state?.isStale).toBe(false);
-      expect(state?.metadata.ownerId).toBe(holderAcquired.ownerId);
-    });
 
     const waiter = spawnVaultLockChild("hold", lockRoot, vaultPath);
-    await waiter.nextEvent("attempting");
-    await expectLockState(lockRoot, vaultPath, (state) => {
-      expect(state).not.toBeNull();
-      expect(state?.isStale).toBe(false);
-      expect(state?.metadata.ownerId).toBe(holderAcquired.ownerId);
+    const waited = await waiter.nextEvent("waited");
+    expect(waited.ownerId).toBe(holderAcquired.ownerId);
+    await expect(inspectVaultRunLock({ lockRoot, vaultPath })).resolves.toMatchObject({
+      isStale: false,
+      metadata: { ownerId: holderAcquired.ownerId },
     });
 
     holder.release();
     await holder.nextEvent("released");
     const waiterAcquired = await waiter.nextEvent("acquired", 5_000);
-    await expectLockState(lockRoot, vaultPath, (state) => {
-      expect(state).not.toBeNull();
-      expect(state?.isStale).toBe(false);
-      expect(state?.metadata.ownerId).toBe(waiterAcquired.ownerId);
+    await expect(inspectVaultRunLock({ lockRoot, vaultPath })).resolves.toMatchObject({
+      isStale: false,
+      metadata: { ownerId: waiterAcquired.ownerId },
     });
 
     waiter.release();
@@ -267,8 +261,6 @@ describe("vault lock", () => {
 
     await expect(holder.exit).resolves.toMatchObject({ code: 0, signal: null });
     await expect(waiter.exit).resolves.toMatchObject({ code: 0, signal: null });
-    childProcesses.delete(holder.child);
-    childProcesses.delete(waiter.child);
   });
 
   test("allows another process to take over a stale lock after the holder exits", async () => {
@@ -276,7 +268,6 @@ describe("vault lock", () => {
     const vaultPath = "/tmp/dev-vault";
     const staleMs = 150;
     const crashedHolder = spawnVaultLockChild("crash-after-acquire", lockRoot, vaultPath, staleMs);
-    await crashedHolder.nextEvent("attempting");
     const crashedAcquired = await crashedHolder.nextEvent("acquired");
     await expectLockState(lockRoot, vaultPath, (state) => {
       expect(state).not.toBeNull();
@@ -285,7 +276,6 @@ describe("vault lock", () => {
     });
 
     await expect(crashedHolder.exit).resolves.toMatchObject({ code: 0, signal: null });
-    childProcesses.delete(crashedHolder.child);
     await expectLockState(
       lockRoot,
       vaultPath,
@@ -299,7 +289,6 @@ describe("vault lock", () => {
     );
 
     const waiter = spawnVaultLockChild("hold", lockRoot, vaultPath, staleMs);
-    await waiter.nextEvent("attempting");
     const waiterAcquired = await waiter.nextEvent("acquired", 3_000);
     await expectLockState(lockRoot, vaultPath, (state) => {
       expect(state).not.toBeNull();
@@ -315,7 +304,6 @@ describe("vault lock", () => {
     expect(waiterAcquired.acquiredAt).toBeGreaterThanOrEqual(crashedAcquiredAt + staleMs);
     expect(waiterReleased.releasedAt).toBeGreaterThanOrEqual(waiterAcquired.acquiredAt ?? 0);
     await expect(waiter.exit).resolves.toMatchObject({ code: 0, signal: null });
-    childProcesses.delete(waiter.child);
   });
 
   test("heartbeat updates are atomic so concurrent readers never see truncated JSON", async () => {
@@ -459,8 +447,6 @@ describe("vault lock", () => {
     const contenderA = spawnVaultLockChild("hold", lockRoot, vaultPath, staleMs);
     const contenderB = spawnVaultLockChild("hold", lockRoot, vaultPath, staleMs);
 
-    await Promise.all([contenderA.nextEvent("attempting"), contenderB.nextEvent("attempting")]);
-
     const acquiredA = contenderA.nextEvent("acquired", 5_000);
     const acquiredB = contenderB.nextEvent("acquired", 5_000);
 
@@ -479,8 +465,8 @@ describe("vault lock", () => {
       })),
     ]);
 
-    // While the winner holds the lock, the on-disk lock must remain owned by the winner.
-    await new Promise((resolve) => setTimeout(resolve, 120));
+    const waited = await firstWinner.other.nextEvent("waited");
+    expect(waited.ownerId).toBe(firstWinner.event.ownerId);
     const midState = await inspectVaultRunLock({ lockRoot, staleMs: 5_000, vaultPath });
     expect(midState?.metadata.ownerId).toBe(firstWinner.event.ownerId);
 
@@ -494,8 +480,6 @@ describe("vault lock", () => {
     await firstWinner.other.nextEvent("released", 5_000);
     await expect(contenderA.exit).resolves.toMatchObject({ code: 0, signal: null });
     await expect(contenderB.exit).resolves.toMatchObject({ code: 0, signal: null });
-    childProcesses.delete(contenderA.child);
-    childProcesses.delete(contenderB.child);
   });
 
   test("clearVaultRunLockMarker surfaces non-zero CLI failures instead of masking them", async () => {
@@ -534,19 +518,8 @@ describe("vault lock", () => {
 
 type VaultLockChildMode = "crash-after-acquire" | "hold";
 
-interface VaultLockChildEvent {
-  acquiredAt?: number;
-  message?: string;
-  ownerId?: string;
-  pid?: number;
-  releasedAt?: number;
-  startedAt?: number;
-  type: "acquired" | "attempting" | "error" | "released";
-}
-
 interface VaultLockChildHandle {
   child: ChildProcessWithoutNullStreams;
-  events: VaultLockChildEvent[];
   exit: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
   nextEvent(type: VaultLockChildEvent["type"], timeoutMs?: number): Promise<VaultLockChildEvent>;
   release(): void;
@@ -573,7 +546,6 @@ function spawnVaultLockChild(
       stdio: ["pipe", "pipe", "pipe"],
     },
   );
-  childProcesses.add(child);
 
   const events: VaultLockChildEvent[] = [];
   const pendingResolvers = new Set<() => void>();
@@ -597,7 +569,7 @@ function spawnVaultLockChild(
   });
 
   const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-    child.once("exit", (code, signal) => {
+    child.once("close", (code, signal) => {
       stdout.close();
       exitResult = { code, signal };
 
@@ -648,26 +620,19 @@ function spawnVaultLockChild(
 
       await new Promise<void>((resolve) => {
         const wake = () => {
+          clearTimeout(timer);
           pendingResolvers.delete(wake);
           resolve();
         };
 
         pendingResolvers.add(wake);
-        const remainingMs = Math.max(1, timeoutMs - (Date.now() - startedAt));
-        setTimeout(
-          () => {
-            pendingResolvers.delete(wake);
-            resolve();
-          },
-          Math.min(remainingMs, 100),
-        );
+        const timer = setTimeout(wake, timeoutMs - (Date.now() - startedAt));
       });
     }
   }
 
-  return {
+  const handle = {
     child,
-    events,
     exit,
     nextEvent,
     release() {
@@ -675,6 +640,8 @@ function spawnVaultLockChild(
       child.stdin.end();
     },
   };
+  childProcesses.push(handle);
+  return handle;
 }
 
 async function expectLockState(
