@@ -173,7 +173,7 @@ export function captureShellExports(profile: Omit<CaptureProfile, "warnings">): 
 /**
  * Run the capture instance in the FOREGROUND until it exits, forwarding
  * SIGINT/SIGTERM. Supervise it with whatever keeps processes alive on the host
- * (`amp orb service start`, tmux, a terminal); there is intentionally no
+ * (a terminal, tmux, a systemd or launchd service); there is intentionally no
  * detach/reap/reuse logic here - that lifecycle belongs to the runner.
  */
 export async function runCaptureInstance(
