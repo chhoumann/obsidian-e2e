@@ -1,1415 +1,341 @@
-# obsidian-e2e
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/readme/hero-light.svg">
+    <img src="docs/readme/hero-light.svg" width="434" alt="obsidian-e2e">
+  </picture>
+</h1>
 
-Vitest-first end-to-end test utilities for Obsidian plugins.
+obsidian-e2e tests Obsidian plugins in the desktop app your users run. It gives Vitest fixtures for the app, the vault and your plugin, and a runner that starts a private Obsidian with its own vault for each checkout. On Linux it runs without a display, so the same suite works on a server and in CI.
 
-`obsidian-e2e` is a thin testing library around a live Obsidian vault and the
-globally installed `obsidian` CLI. It stays plugin-agnostic on purpose: you get
-generic fixtures for Obsidian, vault access, and per-test sandboxes, then opt
-into plugin-specific behavior through `obsidian.plugin(id)`.
+[Install](#install) · [Start with an AI coding agent](#start-with-an-ai-coding-agent) · [Quickstart](#quickstart) · [Full docs](https://tools.obsidian.guide/obsidian-e2e/)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/architecture-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/readme/architecture-light.svg">
+    <img src="docs/readme/architecture-light.svg" width="520" alt="A Vitest test drives one private instance per worktree: an isolated vault with your plugin build, opened in a live Obsidian app through the Obsidian CLI, on Xvfb on Linux. The test then checks the DOM and app state, vault files and metadata, and screenshots over CDP.">
+  </picture>
+</p>
 
 ## Install
 
 ```bash
-pnpm add -D obsidian-e2e
+npm i -D obsidian-e2e
 ```
-
-Requirements:
-
-- Node 22.12 or newer.
-- Obsidian desktop and its `obsidian` CLI client.
-- If you do not use the [instance runner](#instance-runner-cli), the CLI must be
-  on `PATH` and your target vault must be open and reachable from it. The runner
-  provisions the vault and starts Obsidian for you.
-
-## Public Entry Points
-
-- `obsidian-e2e`
-  - low-level client: `createObsidianClient()`, `createVaultApi()`,
-    `createSandboxApi()`
-  - note helpers: `createNoteDocument()`, `parseNoteDocument()`,
-    `stringifyNoteDocument()`
-  - lifecycle without Vitest: `createTestContext()`, `withVaultSandbox()`,
-    `captureFailureArtifacts()`, `DEFAULT_FAILURE_ARTIFACTS_DIR`
-  - vault lock: `acquireVaultRunLock()`, `inspectVaultRunLock()`,
-    `readVaultRunLockMarker()`, `clearVaultRunLockMarker()`
-  - errors: `DevEvalError`, `DevEvalAsyncError`, `ObsidianCommandError`,
-    `ObsidianCommandDispatchError`, `ObsidianCommandTimeoutError`,
-    `WaitForTimeoutError`
-  - `resolveObsidianEnvOptions()` / `verifyVaultPath()` and the shared types
-- `obsidian-e2e/vitest`
-  - `createObsidianTest()`
-  - `createPluginTest()`
-  - `createPluginHarness()` (suite-scoped)
-  - `registerFailureArtifacts()`
-  - the vault lock helpers and `resolveObsidianEnvOptions()` /
-    `verifyVaultPath()`, as in the main entry
-- `obsidian-e2e/matchers`
-  - optional `expect` matchers for vault and sandbox assertions
-- `obsidian-e2e/runner`
-  - programmatic API for the instance runner (see below)
-- `obsidian-e2e/capture`
-  - screenshot/recording primitives over CDP (see "Screenshots And Recordings")
-- `obsidian-e2e` bin
-  - the `obsidian-e2e <provision|start|stop|run|android|capture>` command
-
-## Instance Runner (CLI)
-
-The test helpers above assume Obsidian is already running against a vault the
-`obsidian` CLI can reach. The instance runner is the piece that gets you there:
-it stands up a **worktree-isolated** Obsidian instance - its own vault, its own
-private `HOME`, and its own app process - so parallel git worktrees never collide
-on one vault and a run never touches another plugin's instance or your day-to-day
-Obsidian.
-
-Each consumer keeps a small `obsidian-e2e.config.mjs` at the worktree root and
-points four npm scripts at the bin. The runner adds zero runtime dependencies
-(Node stdlib only).
-
-### Automated runs on macOS
-
-Obsidian has no headless mode on macOS. Its desktop window appears on screen
-and steals focus, even when launched in the background. So on macOS, `start`,
-`run` and `capture launch` refuse to open a new window in automated sessions,
-detected by a nonempty `CI`, `ORCA_AGENT_SESSION_ID`, `ORCA_TERMINAL_HANDLE`,
-`CODEX_THREAD_ID`, `CLAUDECODE` or `CLAUDE_CODE` (including `CI=false`). To
-apply the same rule in any shell, pass `--headless-only` or set
-`OBSIDIAN_E2E_HEADLESS_ONLY=1`. Provisioning, `start --no-launch` and reuse of
-a running instance still work.
-
-Run automated suites headlessly on Linux instead (see
-[Headless Linux](#headless-linux-xvfb--docker--ci)). When a visible macOS
-window is intentional, pass `--allow-gui` or set `OBSIDIAN_E2E_ALLOW_GUI=1`.
-This overrides both checks. Both environment switches accept `1` or `true`.
-The programmatic launch options are `allowGui` and `headlessOnly`.
-
-### Why worktree isolation
-
-- Two checkouts of the same plugin (e.g. a feature branch and `main`) each get a
-  distinct vault name and a distinct `/tmp` profile, so their instances never
-  fight over one `obsidian vault=dev`.
-- The profile lives under a private `HOME`, with a separate CLI socket and
-  `obsidian.json` registry. Runner and capture launches mute audio and use a mock
-  keychain on macOS. Use disposable profiles only. For signing workflows that
-  need the host keychain, call `linkHostKeychains` from `obsidian-e2e/runner`.
-- A version guard refuses to run against an Obsidian build below the plugin's
-  `minAppVersion`, turning a false "missing API" failure into an explicit error.
-
-### Install and configure
 
 ```bash
 pnpm add -D obsidian-e2e
 ```
 
-Create `obsidian-e2e.config.mjs` at the worktree root. Only `pluginId` is
-required; every other field has the default shown here:
-
-```js
-// obsidian-e2e.config.mjs
-export default {
-  pluginId: "your-plugin", // required; drives the plugin dir, community-plugins, reload id, ready probe
-  vaultPrefix: "your-plugin", // default: pluginId. Vault name is `${vaultPrefix}-${worktree basename}`
-  pluginArtifacts: ["manifest.json", "main.js"], // symlinked into the vault; add "styles.css" if you ship one
-  defaultData: {}, // data.json seed on first provision
-  buildCommand: "npm run build", // referenced in the "build first" error text
-  defaultCommand: ["eval", "code=app.vault.getName()"], // the `run` subcommand default
-  readyProbe: {
-    // how the launcher confirms the plugin is live; the default is:
-    kind: "eval",
-    code: 'Boolean(app.plugins.plugins["your-plugin"])',
-    match: "=> true",
-  },
-  envPrefix: undefined, // e.g. "YOURPLUGIN" to also emit legacy <PREFIX>_E2E_* aliases during migration
-  profileRoot: "/tmp/your-plugin-obsidian-e2e", // private profile root
-  // appName: the .app name passed to `open -a` ("Obsidian"); on Linux the executable
-  // path ("/opt/Obsidian/obsidian"). Leave it unset in a config shared across platforms.
-  // obsidianBin: "obsidian", // leave unset to use the CLI provided by the environment
-};
-```
-
-`provision` writes the vault to `<worktree>/.obsidian-e2e-vaults/<vault>` (change
-the parent folder with `--root`). Add `.obsidian-e2e-vaults/` and
-`.obsidian-e2e-artifacts/` to `.gitignore`.
-
-The runner supports macOS and Linux. Windows is untested and has no default app
-path, so pass `--obsidian-app` there.
-
-Local launches require Obsidian and its CLI. The runner resolves the CLI from
-`--obsidian-bin`, `obsidianBin`, `OBSIDIAN_CLI`, `OBSIDIAN_BIN`, then `obsidian`,
-in that order.
-
-On Linux the runner launches the Obsidian executable itself, on headless hosts
-too:
-
-- The executable path comes from `--obsidian-app`, `appName`, `OBSIDIAN_APP`,
-  then `/opt/Obsidian/obsidian`. Capture launch uses the same order without
-  loading runner config. A symlink such as `/usr/bin/obsidian` works. The
-  install must keep `resources/` next to the executable, like the `.deb` in
-  `/opt/Obsidian` or the extracted tarball. Flatpak and Snap do not work.
-- `obsidianBin` must be the `obsidian-cli` client next to the executable, not
-  the executable that `appName` names. The `.deb` links `/usr/bin/obsidian` to
-  the executable, so a bare `obsidian` can resolve to the app. Under Settings >
-  General > Advanced, enable "Command line interface", then use "Set up CLI to
-  work in the terminal". It copies the client to `~/.local/bin/obsidian`, which
-  must come before `/usr/bin` on `PATH`. Or set
-  `obsidianBin: "/opt/Obsidian/obsidian-cli"`.
-- Without `$DISPLAY` the app runs on a private Xvfb display, so headless hosts
-  need `xvfb` and `xauth`. App output goes to `obsidian.log` in the instance
-  directory.
-- The version guard reads cached `obsidian-*.asar` files from
-  `${XDG_CONFIG_HOME:-~/.config}/obsidian` and the installer's
-  `resources/obsidian.asar` next to the executable.
-- Linux Obsidian and its CLI put the CLI socket in `$XDG_RUNTIME_DIR` when it is
-  set. The runner points `HOME` and `XDG_RUNTIME_DIR` at the private `HOME` only
-  in the processes it starts: the app, its own CLI calls, the command `run`
-  forwards, and clients built with `resolveObsidianEnvOptions`.
-  `start --print-env` leaves `XDG_RUNTIME_DIR` in your shell alone, so a bare
-  `obsidian` command there does not reach the instance. Use `run` instead.
-- The CLI socket path, `<profileRoot>/<vault>-<hash>/home/.obsidian-cli.sock`,
-  must fit in the 107 bytes Linux allows. If it does not, `start` fails before
-  it launches anything. Shorten `profileRoot` or the vault name.
-- The app starts with `--remote-debugging-port=0`. Chromium picks a free
-  DevTools port and writes it as the first line of `DevToolsActivePort` in
-  `home/Library/Application Support/obsidian` under the instance directory.
-  Pass that port to `capture` with `--port` or `OBSIDIAN_E2E_CDP_PORT`. This
-  DevTools endpoint is an unauthenticated localhost debugging port, intended
-  for trusted local test environments.
-- The app runs with `XDG_CONFIG_HOME` set to `home/Library/Application Support`
-  under the instance directory. An `obsidian://` link opened from inside the app
-  relaunches the executable without `--user-data-dir`. The relaunch then finds
-  the running instance and hands it the link instead of starting a second app.
-
-### Headless Linux (Xvfb / Docker / CI)
-
-The runner needs no physical display on Linux, so the same suite runs on a CI
-runner, in a Linux container or on a server. Install Obsidian (the `.deb` or the
-extracted tarball, see above), `xvfb` and `xauth`. When `$DISPLAY` is unset,
-`start` puts Obsidian on a private Xvfb display by itself. To give the whole
-job one display instead, wrap it in `xvfb-run -a`. Start, test and stop inside
-the same wrapper, because the display closes when `xvfb-run` exits:
-
 ```bash
-xvfb-run -a sh -c '
-  eval "$(pnpm exec obsidian-e2e start --print-env)"
-  pnpm exec vitest run --config vitest.e2e.config.mts; status=$?
-  pnpm exec obsidian-e2e stop
-  exit $status
-'
+bun add -d obsidian-e2e
 ```
 
-- Set `OBSIDIAN_APP` for an executable outside `/opt/Obsidian`, and
-  `OBSIDIAN_CLI` (or `OBSIDIAN_BIN`) for the CLI client, for example
-  `OBSIDIAN_CLI=/opt/Obsidian/obsidian-cli`. They apply only when no flag or
-  config field sets the value, so one config works on every machine.
-- Linux launches pass `--disable-dev-shm-usage`, so Chromium uses disk-backed
-  shared memory and Docker's default 64 MB `/dev/shm` is enough.
-- On macOS, automated sessions refuse to open a visible window (see
-  [Automated runs on macOS](#automated-runs-on-macos)).
+You need Node 22.12 or newer, Vitest 5 (add `vitest` to the same command if your plugin doesn't have it), and the Obsidian desktop app with its CLI client:
 
-### Subcommands
+- **Linux:** install Obsidian from the `.deb` or the tarball. Flatpak and Snap installs do not work. The CLI client is `obsidian-cli`, next to the executable. Hosts without a display also need `xvfb` and `xauth`.
+- **macOS:** in Obsidian, open **Settings > General > Advanced**, turn on "Command line interface", then use "Set up CLI to work in the terminal".
 
-Add the bin to your `package.json` scripts:
+Windows is untested.
 
-```jsonc
-{
-  "scripts": {
-    "provision:e2e-vault": "obsidian-e2e provision",
-    "start:e2e-obsidian": "obsidian-e2e start",
-    "stop:e2e-obsidian": "obsidian-e2e stop",
-    "obsidian:e2e": "obsidian-e2e run",
-  },
-}
+## Start with an AI coding agent
+
+Open your plugin's repository in Claude Code, Codex, Cursor or another coding agent, and paste this:
+
+```text
+Add a real end-to-end smoke test to this Obsidian plugin with obsidian-e2e.
+Read https://tools.obsidian.guide/obsidian-e2e.md first and use only APIs
+documented there.
+
+1. Inspect the repo. Find the plugin id and minAppVersion in manifest.json,
+   the package manager, the build command, where the build writes main.js and
+   styles.css, and any existing Vitest setup. Pick one command or view that
+   shows the plugin's main behavior.
+2. Check for Node 22.12+, the Obsidian desktop app and its CLI client. On
+   Linux also check for xvfb and xauth. If something is missing, tell me what
+   to install and stop.
+3. Install obsidian-e2e and vitest 5 as dev dependencies. If the repo is on
+   an older Vitest, ask me before upgrading it.
+4. Create obsidian-e2e.config.mjs with pluginId, pluginArtifacts and
+   buildCommand. Artifacts are linked from the repo root by the same relative
+   path, so main.js and manifest.json must exist there after a build.
+5. Create vitest.e2e.config.mts with fileParallelism: false and maxWorkers: 1,
+   kept apart from the unit tests. Create tests/e2e/setup.ts with
+   createPluginTest, resolveObsidianEnvOptions() and captureOnFailure: true.
+6. Write tests/e2e/smoke.test.ts. Create a note in the sandbox, open it, run
+   the plugin through obsidian.command(id).run() or its UI, then assert on
+   the result a user would see. Also assert that obsidian.dev.runtimeErrors()
+   is empty. Do not mock Obsidian. Editor commands are only listed while a
+   note is open.
+7. Add a script that builds, runs `obsidian-e2e start --print-env`, stops if
+   that fails, evals the output, runs Vitest, and always runs
+   `obsidian-e2e stop` at the end. Add .obsidian-e2e-vaults/ and
+   .obsidian-e2e-artifacts/ to .gitignore.
+8. Run the script. On Linux it is headless; set OBSIDIAN_CLI to the
+   obsidian-cli file next to the Obsidian executable. On macOS Obsidian opens
+   a visible window, so ask me before using --allow-gui. Never use my own
+   vaults.
+9. Prove the test can fail: break the behavior it covers, rebuild, see it
+   fail for that reason, then restore the code and see it pass.
+
+Report the files you changed, the commands you ran, the Obsidian version and
+the final Vitest output. If you could not run the test, say so.
 ```
 
-- `provision` - lay down the worktree-local vault (write `.obsidian` config,
-  symlink the plugin artifacts, seed `data.json`). Pure filesystem; never
-  launches Obsidian.
-- `start` - provision, prepare the private profile, guard the app version, then
-  reuse-and-reload a warm instance or launch a fresh one and verify the plugin.
-- `stop` - terminate this worktree's instance (SIGTERM, then SIGKILL for
-  stragglers) and remove its profile. Safe to run when nothing is up.
-- `run` - forward the command after the first non-option token (or after `--`)
-  to the `obsidian` CLI. With no command, the config's `defaultCommand` runs. A
-  warm instance already serving this vault is used as-is (no plugin reload, no
-  ready probe), so plugin and UI state such as an open modal, or a plugin you
-  disabled, survive between separate commands. With no warm instance, `run`
-  brings one up like `start`. Pass `--reload` to redeploy a rebuilt plugin
-  first. `run dev:mobile on|off` waits until the reloaded renderer reports the
-  new mode, so the next command does not race the reload.
+## Quickstart
 
-```bash
-# Provision only, and load the vault env into the current shell:
-eval "$(pnpm run provision:e2e-vault -- --print-env)"
+This example tests a plugin called `my-plugin` whose "Insert heading" command writes a heading taken from its settings.
 
-# Bring an instance up and export its env for a Vitest run:
-eval "$(pnpm run start:e2e-obsidian -- --print-env)"
-
-# Forward a command to the running instance's obsidian CLI:
-pnpm run obsidian:e2e -- eval "code=app.vault.getName()"
-
-# Tear the instance down, and also reap any instance whose worktree is gone:
-pnpm run stop:e2e-obsidian -- --prune
-```
-
-Shared flags: `--vault --root --worktree --data --profile-root --obsidian-app
---obsidian-bin --config` (value) and `--force --json --help` (boolean).
-Per-subcommand extras: `provision` adds `--print-env`; `start` adds `--print-env
---no-launch --headless-only --allow-gui --skip-version-guard`; `stop` adds
-`--dry-run --prune`; `run` adds `--reload --headless-only --allow-gui
---skip-version-guard` and forwards everything after the first non-option token.
-
-### Env contract
-
-Under `--print-env`, `stdout` carries **only** `export` lines (so
-`eval "$(...)"` is safe) and every human message goes to `stderr`. The canonical
-names are always emitted; the legacy `<PREFIX>_E2E_*` aliases are emitted only
-when `envPrefix` is set, so a harness can migrate off its old names at its own
-pace.
-
-| Variable                                                | Emitted by                 | Meaning                                                |
-| ------------------------------------------------------- | -------------------------- | ------------------------------------------------------ |
-| `OBSIDIAN_E2E_VAULT`                                    | `provision`, `start`       | the isolated vault name (harnesses default to `"dev"`) |
-| `OBSIDIAN_E2E_VAULT_PATH`                               | `provision`, `start`       | absolute path to the provisioned vault                 |
-| `OBSIDIAN_E2E_OBSIDIAN_HOME`                            | `start`                    | the private `HOME` for this instance                   |
-| `OBSIDIAN_BIN`                                          | `start`                    | only when a non-default `--obsidian-bin` is set        |
-| `<PREFIX>_E2E_VAULT` / `_VAULT_PATH` / `_OBSIDIAN_HOME` | both, when `envPrefix` set | legacy aliases during migration                        |
-
-### Android (emulator)
-
-The `android` family runs the plugin inside the **real Obsidian Android app**
-on an emulator - the only way to exercise genuine mobile behavior (touch
-long-press drags, `Platform.isMobile` code paths, the mobile settings UI)
-rather than desktop mobile-emulation. The app is driven over its webview
-devtools socket (Obsidian mobile ships with webview debugging enabled), so the
-runner needs no obsidian CLI on the device.
-
-One-time machine setup (the runner never does this for you):
-
-```bash
-# An AVD from a google_apis image - it must be adb-rootable, so NOT a
-# Play-Store image. KVM access is required for x86_64 emulation.
-sdkmanager "platform-tools" "emulator" "system-images;android-34;google_apis;x86_64"
-avdmanager create avd -n obsidian-e2e -k "system-images;android-34;google_apis;x86_64"
-# The official APK is published as a release asset on obsidianmd/obsidian-releases.
-```
-
-Then add the `android` block to `obsidian-e2e.config.mjs`:
+Create `obsidian-e2e.config.mjs` in the plugin's root. Only `pluginId` is required.
 
 ```js
 export default {
-  pluginId: "your-plugin",
-  // ...desktop config...
-  android: {
-    avd: "obsidian-e2e", // required: the AVD name to boot/reuse
-    apk: "apks/Obsidian.apk", // only needed until the app is installed on the AVD
-    adbBin: "adb", // default
-    emulatorBin: "emulator", // default
-    cdpPort: 9222, // host port forwarded to the webview devtools socket
-    bootTimeoutMs: 240_000,
-  },
+  pluginId: "my-plugin",
+  pluginArtifacts: ["manifest.json", "main.js", "styles.css"],
 };
 ```
 
-- `android start` - boot (or reuse) the AVD, install the app if needed, create
-  and select the vault, push the plugin artifacts and the `data.json` seed
-  (first provision only), enable the plugin, and run the ready probe. Supports
-  `--print-env` (emitting `OBSIDIAN_E2E_ANDROID_SERIAL`, `_CDP_PORT`, `_VAULT`,
-  `_VAULT_PATH`) and `--json`.
-- `android run [-- eval code=<js>]` - bring the instance up, then evaluate the
-  expression in the app over CDP and print `=> <value>`. Only the `eval`
-  spelling is supported (there is no obsidian CLI socket on Android); a
-  command-kind `readyProbe` likewise falls back to the plugin-loaded check.
-- `android stop` - force-stop the app and shut the emulator down.
+The runner links those files from your repo into the test vault, so leave out `styles.css` if you don't ship one.
 
-Vault provisioning writes no first-run UI automation: app-storage vaults are
-plain folders under the app's external files dir, and the opened vault is
-whatever webview-localStorage `mobile-selected-vault` names - the runner
-creates the folder over `adb root` and flips that key over CDP. Real touch
-gestures for tests go through `adb shell input` against the booted serial;
-sub-100ms timing needs CDP `Input.dispatchTouchEvent`.
-
-### Safety notes
-
-- **Version guard.** `start` and `run` refuse to launch (or to reuse a warm
-  instance across) an Obsidian app-code version below the plugin's
-  `minAppVersion`, and hard-fail reuse when Obsidian updated mid-session (the
-  running renderer no longer matches). Bypass with `--skip-version-guard`. A
-  plain `run` against a warm instance still applies this guard, read-only,
-  before forwarding.
-- **Secure `/tmp` handling.** The profile root defaults under world-writable
-  `/tmp`. Every path that creates, reads, or removes inside it refuses a
-  symlinked, foreign-owned, or group/other-accessible directory and fails closed
-  rather than following a planted link.
-- **Reaper semantics.** An instance is orphaned once its backing worktree is gone
-  from disk (the signature of a worktree removed on merge). `start` and any
-  `run` that brings an instance up reap orphans as a self-healing safety net,
-  and `stop --prune` reaps them on demand; a running-but-leaked instance for a
-  live worktree is never reaped.
-
-### Cleanup when a worktree is removed
-
-Stop a worktree's instance before you delete the worktree, for example from the
-removal hook of your worktree tool. Keep the call best-effort so removal never
-fails on a stale instance:
-
-```bash
-node_modules/.bin/obsidian-e2e stop --worktree "$WORKTREE_PATH" || true
-```
-
-`stop --prune` and the reaper in `start` also stop instances whose worktree is
-already gone.
-
-### Programmatic API
-
-Everything the bin does is available from `obsidian-e2e/runner` for scripts that
-need to orchestrate instances directly - `loadRunnerConfig`,
-`resolveProvisionOptions`, `provisionVault`, `resolveInstanceOptions`,
-`ensureObsidianInstance`, `stopInstance`, `reapOrphanedInstances`,
-`runObsidianE2ECli`, and the supporting types.
-
-For a custom restart, call `await repairRunnerAppConfig(vaultPath)` from
-`obsidian-e2e/runner` after Obsidian quits and before relaunching it. This
-restores the runner settings in `.obsidian/app.json`, recreating missing or
-malformed content. It preserves unrelated settings and leaves
-`community-plugins.json` and its plugin order untouched.
-
-## Screenshots And Recordings (`capture`)
-
-`obsidian-e2e capture` (and `obsidian-e2e/capture` programmatically) is a set of
-small, composable primitives for documentation screenshots and demo recordings
-of a live Obsidian window over the Chrome DevTools Protocol. It is deliberately
-not a scenario framework: drive the UI between calls with anything
-(`agent-browser --cdp <port>`, the `obsidian` CLI, `capture type`, your own
-CDP), and every capture command prints a JSON result whose sizes/durations were
-checked after writing.
-
-| Command                              | What it does                                                                                                                                                                                                                                                                                                                                                                          |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `launch --vault <dir>`               | Foreground capture instance: own HOME/profile, `--remote-debugging-port` (default 9333), real `--force-device-scale-factor` (default 2), `xvfb-run` on Linux without `$DISPLAY`. Separate from the runner's test instance. `--print-env` prints its exports.                                                                                                                          |
-| `prepare`                            | Waits until the window is capturable (reconnecting through reloads), sets the content size, theme, font and capture CSS, then verifies viewport, DPR, theme and that the font is really installed.                                                                                                                                                                                    |
-| `screenshot <out.png>`               | Viewport, `--selector`, top-most `--modal`, or any `--rect-js` expression; `--pad`, `--expand` (lift modal max-height), `--clean` (blur, drop suggestion popovers, no spellcheck squiggles). Cropped by Chromium at the real DPR; fails if the target is off-screen or the PNG is the wrong size.                                                                                     |
-| `type <text>`                        | Paced typing scheduled inside the page (one CDP call), so recordings stay real-time. Waits for the selector/focus.                                                                                                                                                                                                                                                                    |
-| `record <out.webm\|mp4> -- <cmd...>` | Records while `<cmd>` drives the UI. Capture and final encoding are separate, and the video length is checked against wall-clock time. Non-zero exit, timeout (`--max-seconds`) or a signal discards the take and returns the same status; temp files are always removed and an existing output is only replaced by a verified take. `--cursor` draws a pointer for CDP mouse events. |
-| `gif`, `sheet`, `probe`              | Palette GIF (+ `gifsicle -O3 --lossy` when installed), a contact sheet for reviewing a take, and an ffprobe summary.                                                                                                                                                                                                                                                                  |
-
-Recording backends (`--backend`, default `auto`):
-
-- `x11`: ffmpeg `x11grab` of the window's region on the X display
-  (Linux/Xvfb). Constant-rate, independent of CDP traffic, and the `--cursor`
-  overlay is page content so it is captured (the real X pointer is hidden,
-  since CDP input never moves it). `auto` only picks it on the private Xvfb
-  display started by `capture launch`; elsewhere pass `--backend x11`
-  explicitly and keep other windows off the region. The window must stay
-  on-screen, unobscured by other Obsidian windows, and fixed in size and
-  position for the whole take, or the take is rejected.
-- `screencast`: CDP `Page.startScreencast`. Works anywhere (macOS, no X) and
-  captures page pixels only, but tops out around 15-20 distinct fps at
-  2560x1600 and adds renderer load.
-
-Measured on a 2 vCPU Linux VM at 2560x1600 (frame content decoded from a
-timestamp barcode burned into the page): `x11` at `--fps 30` kept 27-31
-distinct fps during palette typing, per-key `agent-browser` input, clicks and
-100 concurrent `agent-browser eval` calls, with video length within 0.1 s of
-page time; `screencast` managed 15-17. Heavy scenes are bounded by the app:
-a graph view plus continuous scrolling rendered at 13 fps with no recorder,
-~10 fps while recording with `x11 --fps 30`, and 12 fps with `x11 --fps 10`.
-Use `--fps 10` (the default) for GIFs and heavy scenes and `--fps 30` for
-smooth light UI. Drive typing with `capture type` (one in-page call per
-string) rather than one CDP call per key.
-
-Other page windows (e.g. Settings, which may open as a popout in Obsidian 1.13+)
-are addressed with `--window <title substring>`.
-
-Requirements: Obsidian desktop, `ffmpeg`, and on Linux `xvfb`/`xauth`;
-optional `gifsicle` and the fonts you ask for (Debian/Ubuntu:
-`apt-get install xvfb xauth ffmpeg gifsicle fonts-inter`). Node 22+ (global
-`WebSocket`).
-
-```bash
-# A vault to capture (any folder works; `provision` links the plugin build).
-# Delete .obsidian/core-plugins.json if you need core plugins such as the palette.
-obsidian-e2e provision --root /tmp/capture --vault Demo
-eval "$(obsidian-e2e capture launch --vault /tmp/capture/Demo --print-env)"
-# `capture launch` runs in the foreground. Keep it in its own terminal, tmux pane or service:
-obsidian-e2e capture launch --vault /tmp/capture/Demo
-HOME=$OBSIDIAN_E2E_CAPTURE_HOME XDG_RUNTIME_DIR=$OBSIDIAN_E2E_CAPTURE_HOME \
-  obsidian vault=Demo plugins:restrict off # enable community plugins
-
-obsidian-e2e capture prepare --width 1280 --height 800 --scale 2 \
-  --theme light --font Inter --hide-secret-warning
-obsidian-e2e capture screenshot modal.png --modal --pad 16 --clean
-obsidian-e2e capture record demo.webm --cursor -- ./drive-the-ui.sh
-obsidian-e2e capture gif demo.webm demo.gif && obsidian-e2e capture sheet demo.webm review.png
-```
-
-Notes from real captures:
-
-- Use a named `AGENT_BROWSER_SESSION` with `agent-browser --cdp <port>`;
-  `agent-browser connect` launches its own browser instead of attaching. Don't
-  mix in `agent-browser set viewport`: `prepare` sizes the real window so hit
-  testing and captures agree.
-- An app reload (including toggling desktop mobile emulation) drops injected
-  CSS; re-run `prepare`. Recordings survive reloads.
-- Tall content: `prepare --height 1900` plus `screenshot --expand`; screenshots
-  refuse targets that do not fit the viewport rather than capturing a clipped
-  image.
-- Desktop mobile-layout captures (`app.emulateMobile(true)`, then `prepare`
-  with a phone-sized window) show Obsidian's mobile layout inside the desktop
-  app; they are **not** captures from real mobile hardware or the Android app.
-
-## Setup
-
-`tests/setup.ts`
+Create `vitest.e2e.config.mts`. All tests share one running app, so they must not run in parallel.
 
 ```ts
-import { createObsidianTest } from "obsidian-e2e/vitest";
-import "obsidian-e2e/matchers";
-
-export const test = createObsidianTest({
-  vault: "dev",
-  bin: process.env.OBSIDIAN_BIN ?? "obsidian",
-  sandboxRoot: "__obsidian_e2e__",
-  timeoutMs: 5_000,
-});
-```
-
-`vite.config.ts`
-
-```ts
-import { defineConfig } from "vite-plus";
+import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   test: {
+    include: ["tests/e2e/**/*.test.ts"],
     fileParallelism: false,
     maxWorkers: 1,
+    testTimeout: 60_000,
   },
 });
 ```
 
-`timeoutMs` (default 5 seconds) and `intervalMs` (default 100 ms) are the
-defaults for `waitFor` and the other wait helpers. Each CLI command has its own
-deadline, `defaultExecOptions.timeoutMs`, which defaults to 30 seconds.
-
-Run Obsidian-backed tests serially. A live Obsidian app and shared vault are
-not safe to hit from multiple Vitest workers at once, so `fileParallelism: false`
-and `maxWorkers: 1` should be treated as the default, not as an optimization.
-
-## Shared Vault Locking
-
-If multiple worktrees or separate test runs all point at the same
-`obsidian vault=dev` vault, you can enable `sharedVaultLock` to serialize access
-across those runs:
+Create `tests/e2e/setup.ts`. `resolveObsidianEnvOptions()` reads the variables the runner exports, which point the tests at the private instance.
 
 ```ts
-import { createObsidianTest, createPluginTest } from "obsidian-e2e/vitest";
-
-export const test = createObsidianTest({
-  vault: "dev",
-  sharedVaultLock: true,
-});
-
-export const pluginTest = createPluginTest({
-  vault: "dev",
-  pluginId: "my-plugin",
-  sharedVaultLock: {
-    onBusy: "wait",
-    timeoutMs: 60_000,
-  },
-});
-```
-
-`sharedVaultLock` is acquired once per worker before that worker starts using
-the shared vault. The authoritative state is a host-side lock directory keyed
-by the resolved vault path. That file-backed lock owns the lease, updates a
-heartbeat, and allows stale-lock takeover after the configured timeout window.
-
-For visibility inside the running app, the holder also publishes a best-effort
-marker into the Obsidian process. That marker is not authoritative. The
-filesystem lock is the source of truth, and the app marker is only there to
-help humans understand which run currently owns the vault.
-
-For a manual `beforeAll` / `afterAll` lifecycle, import the lock helpers from
-the main package. You do not need `obsidian-e2e/vitest` for this:
-
-```ts
-import { afterAll, beforeAll } from "vite-plus/test";
-import {
-  acquireVaultRunLock,
-  clearVaultRunLockMarker,
-  createObsidianClient,
-  type VaultRunLock,
-} from "obsidian-e2e";
-
-const obsidian = createObsidianClient({ vault: "dev" });
-let vaultLock: VaultRunLock | undefined;
-
-beforeAll(async () => {
-  await obsidian.verify();
-
-  vaultLock = await acquireVaultRunLock({
-    vaultName: obsidian.vaultName,
-    vaultPath: await obsidian.vaultPath(),
-  });
-
-  await vaultLock.publishMarker(obsidian);
-});
-
-afterAll(async () => {
-  await clearVaultRunLockMarker(obsidian);
-  await vaultLock?.release();
-});
-```
-
-For lock diagnostics, both `obsidian-e2e` and `obsidian-e2e/vitest` export:
-
-```ts
-import { inspectVaultRunLock, readVaultRunLockMarker } from "obsidian-e2e";
-
-const state = await inspectVaultRunLock({
-  vaultPath: "/absolute/path/to/dev-vault",
-});
-
-const marker = await readVaultRunLockMarker(obsidian);
-```
-
-`inspectVaultRunLock()` reads the authoritative host-side lock state and
-returns the current metadata, lock directory, heartbeat age, and stale status.
-`readVaultRunLockMarker()` reads the best-effort marker from the running
-Obsidian app.
-
-Within one worker/process, reacquiring the same shared-vault lock is reentrant:
-the existing lease is reused instead of contending against itself. Across
-different processes or worktrees, contention still serializes access through
-the host-side lock.
-
-The lock path is covered by a real multi-process smoke test: one process can
-hold the lease while another waits, and a second process can also take over
-after the original holder dies and its heartbeat goes stale.
-
-The fixture layer is also covered the same way: separate `createObsidianTest()`
-runs can contend for the same `sharedVaultLock`, and the smoke path verifies
-that one run waits until the other releases or goes stale. That proves lock
-handoff across process boundaries, not safe parallel mutation inside one vault.
-
-This mode prevents collisions between concurrent runs that share one live
-vault, but it does not create true parallel execution inside that vault. It
-serializes access. If your goal is real parallelism, use separate vaults rather
-than one shared `vault: "dev"` target.
-
-## Writing Tests
-
-```ts
-import { expect } from "vite-plus/test";
-import { test } from "./setup";
-
-test("reloads a plugin after patching its data file", async ({ obsidian, vault, sandbox }) => {
-  const plugin = obsidian.plugin("my-plugin");
-
-  await sandbox.writeNote({
-    path: "tpl.md",
-    frontmatter: {
-      tags: ["template"],
-    },
-    body: "template body",
-  });
-  await vault.write("notes/source.md", "existing");
-
-  await plugin.data<{ enabled: boolean }>().patch((draft) => {
-    draft.enabled = true;
-  });
-
-  await plugin.reload();
-
-  await expect(sandbox).toHaveFile("tpl.md");
-  await expect(vault).toHaveFileContaining("notes/source.md", "existing");
-});
-```
-
-Fixture summary:
-
-- `obsidian`
-  - the client: `app`, `dev`, `metadata`, `command(id)`, `commands()`, `exec`,
-    `execText`, `execJson`, `waitFor`, `vaultPath`, `plugin(id)` and the rest
-    listed under [App And Commands](#app-and-commands)
-- `vault`
-  - reads and writes anywhere in the vault rooted at the active Obsidian vault:
-    `read`, `write`, `exists`, `delete`, `mkdir`, `json(path)`,
-    `waitForContent`, `waitForExists`, `waitForMissing`
-- `sandbox`
-  - a per-test disposable directory under `sandboxRoot`; automatically cleaned
-    up after each test
-  - everything `vault` has, plus `path()`, `writeNote()`, `readNote()` and
-    `cleanup()`
-
-Plugin data mutations are snapshotted on first write and restored automatically
-after each test. Sandbox files are also cleaned up automatically.
-
-## Note Helpers And Test Context
-
-Use `sandbox.writeNote()` when the test cares about note structure rather than
-raw YAML formatting:
-
-```ts
-await sandbox.writeNote({
-  path: "Inbox/Today.md",
-  frontmatter: {
-    mood: "focused",
-    tags: ["daily"],
-  },
-  body: "# Today\n",
-});
-
-await expect(sandbox.readNote("Inbox/Today.md")).resolves.toMatchObject({
-  body: "# Today\n",
-  frontmatter: {
-    mood: "focused",
-    tags: ["daily"],
-  },
-});
-
-await obsidian.metadata.waitForFrontmatter(sandbox.path("Inbox/Today.md"), (frontmatter) =>
-  frontmatter.tags.includes("daily"),
-);
-```
-
-`readNote()` is file-derived. Metadata-cache reads stay under
-`obsidian.metadata.*`, so tests can distinguish raw file content from
-"Obsidian has indexed this note".
-
-Outside Vitest fixtures, use the public lifecycle wrapper:
-
-```ts
-import { withVaultSandbox } from "obsidian-e2e";
-
-await withVaultSandbox(
-  {
-    testName: "my-plugin smoke",
-    vault: "dev",
-  },
-  async (context) => {
-    const plugin = await context.plugin("my-plugin", {
-      filter: "community",
-      seedData: { enabled: true },
-    });
-
-    await context.sandbox.writeNote({
-      path: "fixtures/template.md",
-      body: "Hello from template",
-    });
-
-    await plugin.reload();
-  },
-);
-```
-
-## Plugin Test Helper
-
-If you are testing one plugin repeatedly, `createPluginTest()` gives you a
-first-class `plugin` fixture and optional seed helpers for vault files and
-plugin data:
-
-```ts
-import { createPluginTest } from "obsidian-e2e/vitest";
+import { createPluginTest, resolveObsidianEnvOptions } from "obsidian-e2e/vitest";
+import "obsidian-e2e/matchers";
 
 export const test = createPluginTest({
-  vault: "dev",
+  ...resolveObsidianEnvOptions(),
   pluginId: "my-plugin",
-  pluginFilter: "community",
-  seedPluginData: { enabled: true },
-  seedVault: {
-    "fixtures/template.md": {
-      note: {
-        body: "template body",
-        frontmatter: {
-          tags: ["template"],
-        },
-      },
-    },
-    "fixtures/state.json": { json: { ready: true } },
-  },
+  captureOnFailure: true,
 });
 ```
 
-`createPluginTest()`:
-
-- injects `plugin` alongside `obsidian`, `vault`, and `sandbox`
-- enables the target plugin for the test when needed and restores the prior
-  enabled/disabled state afterward
-- seeds vault files before each test and restores the original files afterward
-  - `seedVault` accepts raw strings, `{ json }`, and `{ note }` descriptors
-- seeds `data.json` through the normal plugin snapshot/restore path
-- supports the same opt-in failure artifact capture as `createObsidianTest()`
-
-Example:
+Write the test in `tests/e2e/smoke.test.ts`:
 
 ```ts
-import { expect } from "vite-plus/test";
+import { expect } from "vitest";
 import { test } from "./setup";
 
-test("runs against a seeded plugin fixture", async ({ plugin, vault }) => {
-  await expect(plugin.data<{ enabled: boolean }>().read()).resolves.toEqual({
-    enabled: true,
+test("inserts the heading from settings", async ({ obsidian, plugin, sandbox }) => {
+  await plugin.updateDataAndReload<{ heading: string }>((data) => {
+    data.heading = "Standup";
   });
-  await expect(vault.read("fixtures/template.md")).resolves.toBe("template body");
 
-  await plugin.reload();
+  await sandbox.writeNote({ path: "Daily.md", body: "" });
+  await obsidian.open({ path: sandbox.path("Daily.md") });
+  await obsidian.waitForActiveFile(sandbox.path("Daily.md"));
+
+  await obsidian.command("my-plugin:insert-heading").run();
+
+  await obsidian.waitForNotice("Heading inserted");
+  await sandbox.waitForContent("Daily.md", (text) => text.includes("# Standup"));
+  expect(await obsidian.dev.runtimeErrors()).toEqual([]);
 });
 ```
 
-## Suite-Scoped Plugin Harness
+The sandbox folder is deleted after each test, and `data.json` goes back to what it was.
 
-`createPluginTest()` is per-test: it reloads the plugin and sandboxes the vault
-for every `test()`. Some suites instead want one reload and one sandbox for the
-whole file, restoring only `data.json` between tests. `createPluginHarness()`
-covers that shape while reusing the same lock, sandbox, artifact, and restore
-internals - so you never hand-roll `beforeAll`/`afterEach`/`afterAll`.
+Save this as `scripts/e2e.sh`. It stops before Vitest if Obsidian does not start, and it always cleans up the instance.
 
-It returns a `(testName) => () => { obsidian, plugin, sandbox }` factory. Call it
-once per suite to register the lifecycle hooks; the returned getter yields the
-live context inside each test:
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+
+npm run build
+trap 'npx obsidian-e2e stop' EXIT
+exports="$(npx obsidian-e2e start --print-env)"
+eval "$exports"
+npx vitest run --config vitest.e2e.config.mts
+```
+
+On Linux, point the runner at the CLI client before you run it. The `.deb` links `/usr/bin/obsidian` to the app itself, so a bare `obsidian` can start a second app.
+
+```bash
+export OBSIDIAN_CLI=/opt/Obsidian/obsidian-cli
+bash scripts/e2e.sh
+```
+
+`pnpm exec` or `bunx` work in place of `npx`. Add `.obsidian-e2e-vaults/` and `.obsidian-e2e-artifacts/` to `.gitignore`.
+
+## Write more tests
+
+### Seed the vault and check the UI
+
+`createPluginTest` can write notes and plugin data before each test, and it restores them afterward. Matchers cover the vault, the app and the plugin, and `obsidian.dev.dom()` queries the page.
+
+```ts
+import { createPluginTest, resolveObsidianEnvOptions } from "obsidian-e2e/vitest";
+import { expect } from "vitest";
+import "obsidian-e2e/matchers";
+
+const test = createPluginTest({
+  ...resolveObsidianEnvOptions(),
+  pluginId: "my-plugin",
+  seedPluginData: { heading: "Standup" },
+  seedVault: {
+    "Inbox/Today.md": { note: { frontmatter: { tags: ["daily"] }, body: "" } },
+  },
+});
+
+test("opens a seeded note", async ({ obsidian, plugin, vault }) => {
+  await expect(plugin).toHavePluginData({ heading: "Standup" });
+  await expect(vault).toHaveFrontmatter("Inbox/Today.md", { tags: ["daily"] });
+
+  await obsidian.open({ path: "Inbox/Today.md" });
+  await obsidian.waitForActiveFile("Inbox/Today.md");
+  await expect(obsidian).toHaveCommand("my-plugin:insert-heading");
+
+  const titles = await obsidian.dev.dom({
+    selector: ".workspace-tab-header-inner-title",
+    all: true,
+    text: true,
+  });
+  expect(titles).toContain("Today");
+});
+```
+
+Obsidian lists a command only while it is available. If yours uses `editorCallback`, open a note before you check for it.
+
+### Reload once per file
+
+`createPluginTest` prepares the plugin for every test. For a larger suite, `createPluginHarness` reloads it once per file and restores `data.json` between tests.
 
 ```ts
 import { createPluginHarness, resolveObsidianEnvOptions } from "obsidian-e2e/vitest";
-import { expect, test } from "vite-plus/test";
+import { expect, test } from "vitest";
 
 const useMyPlugin = createPluginHarness({
+  ...resolveObsidianEnvOptions(),
   pluginId: "my-plugin",
-  // Canonical OBSIDIAN_E2E_* env, with a legacy per-plugin prefix fallback.
-  ...resolveObsidianEnvOptions({ legacyPrefix: "MYPLUGIN" }),
-  reload: { readyCommandId: "my-plugin:open-view", timeoutMs: 30_000 },
-  // Extra readiness beyond plugin-loaded + ready command.
-  waitUntilReady: (obsidian) =>
-    obsidian.dev.evalJson<boolean>('Boolean(app.plugins.plugins["my-plugin"]?.api)'),
-  // Runs while the plugin is still enabled, before each data.json restore.
-  beforeDataRestore: (obsidian) =>
-    obsidian.dev.evalJsonAsync(
-      '(async () => { await app.plugins.plugins["my-plugin"]?.pendingSave; })()',
-    ),
-  symlinkArtifacts: ["main.js", "manifest.json"],
   captureOnFailure: true,
 });
 
 const getContext = useMyPlugin("my-plugin runtime");
 
-test("keeps the API available after a data reset", async () => {
-  const { obsidian, plugin, sandbox } = getContext();
-  await sandbox.writeNote({ path: "note.md", body: "hi" });
+test("is enabled", async () => {
+  const { plugin } = getContext();
   await expect(plugin.isEnabled()).resolves.toBe(true);
 });
 ```
 
-Lifecycle: `beforeAll` acquires the vault lock and marker, runs the optional
-symlink preflight, creates the sandbox, then reloads the plugin and waits for the
-ready command plus your `waitUntilReady` predicate. `beforeEach` resets
-diagnostics; `afterEach` runs `beforeDataRestore`, restores `data.json`, and
-re-readies the plugin. `afterAll` runs an ordered, error-aggregating teardown:
-plugin data restore, then sandbox removal, then in-app lock-marker clear, and
-only then the vault-lock release - so a waiting run never acquires the vault
-mid-cleanup. A failed marker clear fails the suite instead of being swallowed,
-since it means Obsidian retained stale ownership metadata.
+If your plugin needs time to start, set `reload.readyCommandId` to a command that is always available, or pass `waitUntilReady`.
 
-The harness leaves the plugin enabled after the suite, even if it found the
-plugin disabled. A disabled plugin under test is left over from an earlier
-failure, and disabling it again would fail every later suite in the run. Each
-data restore re-enables the plugin and waits until it is ready, even when
-`beforeDataRestore` or the restore itself fails. `teardownTimeoutMs` (default
-90 seconds) bounds both `afterEach` and `afterAll`, so a restore that has to
-retry a lost CLI reply finishes before the next test starts.
+### Read a failure
 
-`resolveObsidianEnvOptions()` maps the canonical `OBSIDIAN_E2E_VAULT`,
-`OBSIDIAN_E2E_VAULT_PATH`, and `OBSIDIAN_E2E_OBSIDIAN_HOME` env (with an optional
-`legacyPrefix` fallback such as `MYPLUGIN_E2E_VAULT`) into spreadable client
-options. The Obsidian home is injected into `defaultExecOptions.env.HOME`
-per-client, never mutating `process.env`. Pair the returned `expectedVaultPath`
-with `verifyVaultPath()` (or set it on the harness) to refuse running against the
-wrong vault.
+With `captureOnFailure: true`, each failed test writes a folder under `.obsidian-e2e-artifacts/`. It has a screenshot, the page's DOM, the active note, open tabs, notices, console messages, runtime errors and your plugin's data.
 
-## Failure Artifacts
+## Run in CI
 
-Both fixture families support opt-in artifact capture:
+Install Obsidian, `xvfb` and `xauth` on a Linux runner, set `OBSIDIAN_CLI`, and run the same `scripts/e2e.sh`. When `$DISPLAY` is unset, the runner starts Obsidian on a private Xvfb display. If Obsidian is outside `/opt/Obsidian`, set `OBSIDIAN_APP` to the executable, and keep `resources/` next to it.
 
-- `createObsidianTest({ artifactsDir, captureOnFailure })`
-- `createPluginTest({ artifactsDir, captureOnFailure, ... })`
+Upload `.obsidian-e2e-artifacts/` when the job fails.
 
-Example:
+Obsidian has no headless mode on macOS. Its window appears and takes focus, so `start`, `run` and `capture launch` refuse to open one when they detect CI or a coding agent. If you want the window, pass `--allow-gui` or set `OBSIDIAN_E2E_ALLOW_GUI=1`. To refuse in every shell, pass `--headless-only` or set `OBSIDIAN_E2E_HEADLESS_ONLY=1`.
 
-```ts
-import { createObsidianTest, createPluginTest } from "obsidian-e2e/vitest";
+## Capture screenshots and recordings
 
-export const test = createObsidianTest({
-  vault: "dev",
-  captureOnFailure: true,
-});
+`obsidian-e2e capture` makes documentation screenshots and demo videos of a live Obsidian window over the Chrome DevTools Protocol. It needs `ffmpeg` for video, and `gifsicle` makes smaller GIFs if you have it.
 
-export const pluginTest = createPluginTest({
-  vault: "dev",
-  pluginId: "my-plugin",
-  artifactsDir: ".artifacts",
-  captureOnFailure: {
-    screenshot: false,
-  },
-});
+`capture launch` runs in the foreground, so keep it in its own terminal:
+
+```bash
+npx obsidian-e2e provision --root /tmp/capture --vault Demo
+npx obsidian-e2e capture launch --vault /tmp/capture/Demo
 ```
 
-When `captureOnFailure` is enabled, failed tests write artifacts under
-`.obsidian-e2e-artifacts` by default, or under `artifactsDir` if you set one.
-Each failed test gets its own directory named from the test name plus a stable
-task-id suffix, for example:
+The first launch asks whether you trust the vault's plugins. In a second terminal, turn community plugins on through the CLI, then capture:
 
-```txt
-.obsidian-e2e-artifacts/
-  writes-useful-artifacts-abcdef12/
+```bash
+eval "$(npx obsidian-e2e capture launch --vault /tmp/capture/Demo --print-env)"
+HOME="$OBSIDIAN_E2E_CAPTURE_HOME" XDG_RUNTIME_DIR="$OBSIDIAN_E2E_CAPTURE_HOME" \
+  "${OBSIDIAN_CLI:-obsidian}" vault=Demo plugins:restrict off
+
+npx obsidian-e2e capture prepare --width 1280 --height 800 --theme light
+npx obsidian-e2e capture screenshot window.png --clean
+npx obsidian-e2e capture record demo.webm --cursor -- ./drive-the-ui.sh
+npx obsidian-e2e capture gif demo.webm demo.gif
 ```
 
-`createObsidianTest()` captures:
+`record` films while your command drives the UI, and it discards the take if that command fails. `screenshot` also takes `--selector <css>` or `--modal`. See [Screenshots and recordings](https://tools.obsidian.guide/obsidian-e2e/#screenshots-and-recordings) for the recording backends and every flag.
 
-- `active-file.json`
-- `active-note.md`
-- `active-note-frontmatter.json`
-- `console-messages.json`
-- `dom.txt`
-- `editor.json`
-- `notices.json`
-- `runtime-errors.json`
-- `tabs.json`
-- `workspace.json`
-- `screenshot.png` when screenshot capture succeeds
+## Reference
 
-`createPluginTest()` adds:
+The [full docs](https://tools.obsidian.guide/obsidian-e2e/) list every option, flag, matcher and client method.
 
-- `<pluginId>-data.json`
+### Commands
 
-`dom.txt` is the whole `document.body`, one tag per line, so open modals
-(`.modal-container`) and notices (`.notice-container`) are included. Scripts and
-SVG paths are dropped, and input and textarea values (except passwords) are
-written into `value` attributes. `notices.json` lists the notices on screen (`visible`) and the
-notices raised since the diagnostics were last reset (`raised`).
+| Command                      | What it does                                                                                       |
+| ---------------------------- | -------------------------------------------------------------------------------------------------- |
+| `obsidian-e2e provision`     | Writes the vault and links your build. Never starts Obsidian.                                      |
+| `obsidian-e2e start`         | Starts or reuses this checkout's instance, then reloads and checks the plugin.                     |
+| `obsidian-e2e run [cmd]`     | Sends a command to the instance's Obsidian CLI, starting it if needed.                             |
+| `obsidian-e2e stop`          | Stops the instance and deletes its profile. `--prune` also stops instances whose checkout is gone. |
+| `obsidian-e2e capture <cmd>` | Takes screenshots and recordings.                                                                  |
+| `obsidian-e2e android <cmd>` | Runs the plugin in the Obsidian Android app on an emulator.                                        |
 
-Capture timing: Vitest runs `afterEach` hooks, fixture teardown, and
-`onTestFinished` callbacks before `onTestFailed`. `createPluginHarness()`
-captures as soon as the test body fails, before any of those run, so the
-artifacts show the modal or notice that caused the failure and the plugin data
-before the harness restores it (with `sequence.hooks: "parallel"`, alongside your
-`afterEach` hooks instead). `createObsidianTest()` and `createPluginTest()`
-capture during fixture teardown, after your `afterEach` hooks but before
-`onTestFinished` callbacks.
+`run` leaves a running instance as it is, so an open modal survives between commands. After a rebuild, pass `--reload`:
 
-Artifact collection is best-effort. If a specific capture fails, the test still
-fails for its original reason and the framework writes a neighboring
-`*.error.txt` file instead. Screenshot capture is the most environment-sensitive
-part of the set: desktop permissions, display availability, or Obsidian state
-can prevent `screenshot.png` from being produced, in which case you should
-expect `screenshot.error.txt` instead.
-
-For a hand-rolled Vitest lifecycle, register the same early capture from
-`beforeEach`:
-
-```ts
-import { registerFailureArtifacts } from "obsidian-e2e/vitest";
-
-beforeEach((ctx) => {
-  registerFailureArtifacts(ctx, obsidian, { captureOnFailure: true }, obsidian.plugin("my-plugin"));
-});
+```bash
+npx obsidian-e2e run --reload eval "code=app.vault.getName()"
 ```
 
-If you are not using Vitest, the same artifact capture path is available
-directly from the main package:
+Each command prints its flags with `--help`.
 
-```ts
-import { captureFailureArtifacts, createObsidianClient } from "obsidian-e2e";
+### Entry points
 
-const obsidian = createObsidianClient({ vault: "dev" });
+| Import                  | Contents                                                                                           |
+| ----------------------- | -------------------------------------------------------------------------------------------------- |
+| `obsidian-e2e/vitest`   | `createObsidianTest`, `createPluginTest`, `createPluginHarness`, `resolveObsidianEnvOptions`       |
+| `obsidian-e2e/matchers` | `expect` matchers such as `toHaveFile`, `toHaveNote`, `toHaveActiveFile` and `toHavePluginData`    |
+| `obsidian-e2e`          | `createObsidianClient`, `withVaultSandbox` and the vault lock, for scripts without Vitest fixtures |
+| `obsidian-e2e/runner`   | The runner's functions, such as `provisionVault`, `ensureObsidianInstance` and `stopInstance`      |
+| `obsidian-e2e/capture`  | The capture functions, such as `prepareCapture`, `captureScreenshot` and `withRecording`           |
 
-await captureFailureArtifacts(
-  {
-    id: "my_plugin_case_1234abcd",
-    name: "captures plugin diagnostics",
-  },
-  obsidian,
-  {
-    captureOnFailure: true,
-    plugin: obsidian.plugin("my-plugin"),
-  },
-);
+### Fixtures
+
+| Fixture    | Use it to                                                                                               |
+| ---------- | ------------------------------------------------------------------------------------------------------- |
+| `obsidian` | Run commands, open notes, evaluate code, query the DOM and wait for notices, errors or indexed metadata |
+| `vault`    | Read and write files anywhere in the test vault                                                         |
+| `sandbox`  | Do the same in a folder that is deleted after the test                                                  |
+| `plugin`   | Reload, enable or disable your plugin, and edit its `data.json`                                         |
+
+`vault` and `sandbox` only touch files. To wait until Obsidian has indexed a note, use `obsidian.metadata.waitForFrontmatter()` or `waitForFileCache()`.
+
+### Isolation
+
+Each checkout gets its own vault, `HOME`, profile and CLI socket, so a feature branch and `main` can run side by side without touching your own vaults. The vault lives in `.obsidian-e2e-vaults/` in the checkout, and the profile under `/tmp`. The runner refuses to start an Obsidian older than your manifest's `minAppVersion`.
+
+If several runs must share one vault, set `sharedVaultLock` and they [take turns](https://tools.obsidian.guide/obsidian-e2e/#shared-vault-lock).
+
+## Contributing
+
+Bug reports and fixes are welcome in [issues](https://github.com/chhoumann/obsidian-e2e/issues) and pull requests. Run the checks CI runs, and add a changeset with `pnpm changeset` when you change the published package:
+
+```bash
+pnpm install --frozen-lockfile
+pnpm exec vp check
+pnpm exec vp test
+pnpm exec vp pack
+pnpm run test:packed
 ```
 
-## Maintainer CI And Releases
+Merging the version pull request that Changesets opens stages the release on npm. It goes public when a maintainer approves it with `npm stage approve <stage-id>`. See [CHANGELOG.md](CHANGELOG.md) for past releases.
 
-This repo ships with a hardened CI and release flow built around Vite+
-workflow setup, Changesets release orchestration, and npm trusted publishing
-through GitHub OIDC.
-
-At a high level:
-
-- CI installs the toolchain with `setup-vp`, then runs `vp check`,
-  `vp test`, and `vp pack`.
-- When CI fails after artifact capture is enabled in tests, it uploads
-  `.obsidian-e2e-artifacts` so maintainers can inspect the same failure
-  snapshots produced locally.
-- Releases go through Changesets PRs. Merge the version PR that
-  Changesets opens, and the release workflow stages the version on npm. It
-  goes public once a maintainer approves it with `npm stage approve
-  <stage-id>` (2FA).
-
-Maintainer setup notes:
-
-- Configure npm trusted publishing for this package and repository so the
-  GitHub release workflow can stage releases without a long-lived npm token.
-  Allow only `npm stage publish` on the trusted publisher, not `npm publish`.
-- Grant the publish job `id-token: write` so GitHub can mint the OIDC token npm
-  expects, and keep the release workflow permissions aligned with the write
-  actions it needs, such as `contents: write` and `pull-requests: write` for
-  Changesets automation.
-- If you protect publishing behind a GitHub environment, attach that
-  environment to the release job and allow the workflow to use it.
-
-## Matchers
-
-Import `obsidian-e2e/matchers` once in your test setup to register:
-
-- `toHaveActiveFile(path)`
-- `toHaveCommand(commandId)`
-- `toHaveEditorTextContaining(needle)`
-- `toHaveFile(path)`
-- `toHaveFileContaining(path, needle)`
-- `toHaveFrontmatter(path, expected)`
-- `toHaveJsonFile(path)`
-- `toHaveNote(path, { frontmatter?, body?, bodyIncludes? })`
-- `toHaveOpenTab(title, viewType?)`
-- `toHavePluginData(expected)`
-- `toHaveWorkspaceNode(label)`
-
-The matchers extend the `expect` exported by `vitest`. With Vite+ 1.1 or later,
-`vite-plus/test` re-exports that same `expect`. The matcher typings target
-Vitest 5.
-
-Example:
-
-```ts
-import { expect } from "vite-plus/test";
-import { test } from "./setup";
-
-test("writes valid JSON into the sandbox", async ({ sandbox }) => {
-  await sandbox.writeNote({
-    path: "Today.md",
-    frontmatter: {
-      mood: "focused",
-    },
-    body: "# Today\n",
-  });
-
-  await expect(sandbox).toHaveNote("Today.md", {
-    bodyIncludes: "Today",
-    frontmatter: {
-      mood: "focused",
-    },
-  });
-  await expect(sandbox).toHaveFrontmatter("Today.md", {
-    mood: "focused",
-  });
-});
-
-test("asserts active Obsidian state", async ({ obsidian, plugin }) => {
-  await expect(obsidian).toHaveCommand("my-plugin:run");
-  await expect(obsidian).toHaveActiveFile("Inbox/Today.md");
-  await expect(obsidian).toHaveEditorTextContaining("Today");
-  await expect(obsidian).toHaveOpenTab("Today", "markdown");
-  await expect(obsidian).toHaveWorkspaceNode("main");
-  await expect(plugin).toHavePluginData({ enabled: true });
-});
-```
-
-## Low-Level Client
-
-If you need to work below the fixture layer:
-
-```ts
-import { createObsidianClient, createVaultApi, parseNoteDocument } from "obsidian-e2e";
-
-const obsidian = createObsidianClient({
-  vault: "dev",
-  bin: "obsidian",
-  defaultExecOptions: {
-    allowNonZeroExit: true,
-  },
-});
-const vault = createVaultApi({ obsidian });
-
-await obsidian.verify();
-await vault.write("Inbox/Today.md", "# Today\n", { waitForContent: true });
-await expect(await obsidian.metadata.frontmatter("Inbox/Today.md")).toBeNull();
-await obsidian.plugin("my-plugin").reload({
-  waitUntilReady: true,
-  readyOptions: {
-    commandId: "my-plugin:refresh",
-  },
-});
-parseNoteDocument(await vault.read("Inbox/Today.md"));
-```
-
-## App And Commands
-
-The client exposes app-level helpers and command helpers that map directly to
-the real `obsidian` CLI:
-
-- `obsidian.app.version()`
-- `obsidian.app.reload()`
-- `obsidian.app.restart()`
-- `obsidian.app.waitUntilReady()`
-- `obsidian.commands({ filter? })`
-- `obsidian.command(id).exists()`
-- `obsidian.command(id).run()`
-- `obsidian.dev.activeFilePath()`
-- `obsidian.dev.consoleMessages()`
-- `obsidian.dev.diagnostics()`
-- `obsidian.dev.dom({ ... })`
-- `obsidian.dev.editorText()`
-- `obsidian.dev.eval(code)`
-- `obsidian.dev.evalJson(code)`
-- `obsidian.dev.evalJsonAsync(code)`
-- `obsidian.dev.evalRaw(code)`
-- `obsidian.dev.notices()`
-- `obsidian.dev.resetDiagnostics()`
-- `obsidian.dev.runtimeErrors()`
-- `obsidian.dev.screenshot(path)`
-- `obsidian.metadata.fileCache(path)`
-- `obsidian.metadata.frontmatter(path)`
-- `obsidian.metadata.waitForFileCache(path, predicate?)`
-- `obsidian.metadata.waitForFrontmatter(path, predicate?)`
-- `obsidian.metadata.waitForMetadata(path, predicate?)`
-- `obsidian.exec(command, args?)`, `obsidian.execText(...)`, `obsidian.execJson(...)`
-- `obsidian.open({ file? | path?, newTab? })`
-- `obsidian.openTab({ file?, group?, view? })`
-- `obsidian.plugin(id)`
-- `obsidian.sleep(ms)`
-- `obsidian.tabs()`
-- `obsidian.vaultPath()`
-- `obsidian.verify()`
-- `obsidian.waitFor(fn, options?)`
-- `obsidian.waitForActiveFile(path)`
-- `obsidian.waitForConsoleMessage(predicate)`
-- `obsidian.waitForNotice(predicate)`
-- `obsidian.waitForRuntimeError(predicate)`
-- `obsidian.workspace()`
-
-`obsidian.plugin(id)` returns a handle with:
-
-- `enable()`, `disable()`, `isEnabled()`
-- `reload({ waitUntilReady?, readyOptions? })`, `waitUntilReady(options?)`
-- `data<T>()` (a JSON handle with `read()`, `write(value)` and `patch(fn)`),
-  `dataPath()`, `restoreData()`
-- `updateDataAndReload(fn)`, `withPatchedData(fn, run)`, `waitForData(predicate)`
-
-Example:
-
-```ts
-import { expect } from "vite-plus/test";
-import { test } from "./setup";
-
-test("reloads the app and runs a plugin command when it becomes available", async ({
-  obsidian,
-}) => {
-  await obsidian.app.waitUntilReady();
-
-  const commandId = "my-plugin:run";
-
-  if (await obsidian.command(commandId).exists()) {
-    await obsidian.command(commandId).run();
-  }
-
-  await obsidian.app.reload();
-
-  await expect(obsidian.commands({ filter: "my-plugin:" })).resolves.toContain(commandId);
-});
-```
-
-`obsidian.app.restart()` waits for the app to come back by default. Pass
-`{ waitUntilReady: false }` if you need to manage readiness explicitly.
-
-## Vault, Metadata, And Plugin Wait Helpers
-
-The higher-level vault and plugin handles expose the most common polling
-patterns directly, so tests do not need to hand-roll `waitFor()` loops around
-content reads, command discovery, or plugin data migration:
-
-```ts
-test("waits for generated content and plugin state", async ({ obsidian, sandbox, vault }) => {
-  const plugin = obsidian.plugin("my-plugin");
-
-  await vault.write("queue.md", "pending", {
-    waitForContent: true,
-  });
-
-  await vault.waitForContent("queue.md", (content) => content.includes("pending"));
-  await sandbox.writeNote({
-    path: "Inbox/Today.md",
-    frontmatter: {
-      tags: ["daily"],
-    },
-    body: "# Today\n",
-  });
-  await obsidian.metadata.waitForFrontmatter(sandbox.path("Inbox/Today.md"), (frontmatter) =>
-    frontmatter.tags.includes("daily"),
-  );
-
-  await plugin.updateDataAndReload<{ migrations: Record<string, boolean> }>((draft) => {
-    draft.migrations.v2 = true;
-  });
-
-  await plugin.waitForData<{ migrations: Record<string, boolean> }>(
-    (data) => data.migrations.v2 === true,
-  );
-});
-```
-
-`plugin.enable()` and `plugin.disable()` read the plugin's enabled flag back
-from Obsidian instead of trusting the CLI reply. If the reply is lost but the
-toggle took effect, they resolve. If the request never reached Obsidian, they
-send it once more. If Obsidian answers but the flag did not change (for example
-`Failed to enable`), they throw `ObsidianCommandError`. They resolve only after
-Obsidian has saved the plugin list (`community-plugins.json`), so stopping or
-restarting Obsidian right after a toggle keeps it. `plugin.reload()` on a
-disabled plugin enables it, which loads the plugin's `main.js` from disk. Any
-other `Error:` reply to a reload throws `ObsidianCommandError`.
-
-If you just need time to pass without inventing a fake polling condition, use
-`await obsidian.sleep(ms)`.
-
-Workspace and tab readers return parsed structures, so you can inspect layout
-state without writing custom parsers in every test:
-
-```ts
-test("opens a note into a new tab and finds it in the workspace", async ({ obsidian }) => {
-  await obsidian.open({
-    newTab: true,
-    path: "Inbox/Today.md",
-  });
-
-  const tabs = await obsidian.tabs();
-  const workspace = await obsidian.workspace();
-
-  expect(tabs.some((tab) => tab.title === "Today")).toBe(true);
-  expect(workspace.some((node) => node.label === "main")).toBe(true);
-});
-```
-
-For deeper UI inspection, the `dev` namespace exposes the desktop developer
-commands:
-
-```ts
-test("inspects live UI state", async ({ obsidian }) => {
-  const titles = await obsidian.dev.dom({
-    all: true,
-    selector: ".workspace-tab-header-inner-title",
-    text: true,
-  });
-
-  expect(titles).toContain("Today");
-
-  await obsidian.dev.screenshot("artifacts/today.png");
-});
-```
-
-`obsidian.dev.eval()` remains the low-level escape hatch and preserves the raw
-CLI parsing behavior. Use `obsidian.dev.evalJson()` when you want JSON-safe
-typed results and remote error details, `obsidian.dev.evalJsonAsync()` when the
-evaluated code is an async body whose resolved value you need, and
-`obsidian.dev.evalRaw()` when you intentionally need the unstructured CLI output.
-The `evalJson`/`evalJsonAsync` envelope is wrapped in per-call sentinel markers,
-so plugin console output emitted on the eval channel while the code runs (e.g.
-`My Plugin: ...` notices) cannot corrupt the parsed result - no window-global
-polling workaround is needed for logging-heavy operations. `dev.dom()` and
-`dev.screenshot()` remain the safer wrappers around the built-in developer CLI
-commands. Screenshot behavior depends on the active desktop environment, so
-start by validating it locally before relying on it in automation.
-
-### How `evalJsonAsync` awaits long operations
-
-A single `obsidian eval` CLI command holds one socket request open for the whole
-lifetime of an awaited promise, and its reply is the only carrier of the result:
-a timeout kill or a renderer reload mid-eval loses the value forever even when
-the operation itself completed (#21). `evalJsonAsync` therefore never holds a
-long command open. It sends a short kickoff command exactly once - the command
-starts the operation and records its eventual `{ ok, value }` envelope under a
-per-operation nonce inside the app - then retrieves the envelope with short
-idempotent poll reads. A lost reply is recovered by simply reading again, and
-because the kickoff is never resent, the evaluated code cannot run twice.
-
-`timeoutMs` (per call or via `defaultExecOptions`) is the overall deadline for
-the awaited result; each internal CLI command runs on its own short budget.
-Successful results resolve the value and rethrow in-app failures as
-`DevEvalError`, exactly as before. When the result cannot be produced, the call
-throws `DevEvalAsyncError` whose `reason` names the precise transport state
-instead of a generic timeout:
-
-- `ambiguous-delivery`: the kickoff command failed or its reply was lost, and
-  no in-app record of the operation appeared before the deadline; it may or may
-  not have started. The kickoff is never resent, preserving exactly-once
-  execution; the underlying CLI failure is attached as `causeError`.
-- `context-reset`: the operation was confirmed running and then the eval
-  context was wiped (e.g. an app or vault reload); the result was discarded
-  with the previous context.
-- `still-pending`: the awaited promise has not settled within the deadline; the
-  operation may still complete in-app afterwards.
-
-Hand-rolled fire-and-poll loops (a `window` global plus repeated short
-`evalJson` reads) are obsolete: `evalJsonAsync` is that pattern, managed by the
-package.
-
-### How `exec()` recovers lost CLI replies
-
-Every CLI command's reply crosses Obsidian's main-to-renderer bridge exactly
-once, and that bridge loses or delays messages under suite load - a command can
-complete in-app in milliseconds while its reply never reaches the CLI client,
-which then hangs until the transport kills it (#25). `exec()` therefore wraps
-commands in a dispatch protocol: a one-time shim around the in-app CLI
-dispatcher records each command under a per-call nonce before running it and
-stores the reply when the handler settles. A lost reply is recovered by
-idempotent poll reads. Recovery never re-sends a command without positive proof
-it did not run: the shim dedups repeated nonces, refuses payloads pinned to a
-previous shim generation (an app reload), and a reply that cannot be positively
-identified counts as unknown fate rather than as proof of non-execution.
-Non-idempotent commands stay exactly-once.
-The command's handler sees its exact original argv, and the recovered
-`ExecResult` is byte-identical to the direct CLI output (including exit code 0
-for `Error: ...` replies).
-
-Commands that settle inside a short in-app grace stay one CLI roundtrip. Slow
-commands receive `{state:'pending'}`, and polls carry the result without a
-routine CLI kill. Each dispatch attempt has an approximately 2.5s process
-budget, which covers the grace and bridge slack. Polling starts immediately,
-then waits 100ms and doubles the delay after each inconclusive poll up to 1s.
-On the recoverable path, `timeoutMs` remains the overall deadline for the
-command's result. Everything built on `exec()` - `dev.eval`, `dev.evalJson`,
-`command(id).run()`, `plugin(id).reload()`, and the `evalJsonAsync` internals -
-gains the same recovery automatically.
-
-The shim and its registry live on the vault's main window. Obsidian's CLI server
-targets that window, and the runner sets `settingsPopoutWindow: false`.
-
-Defaults: recoverable on the built-in transport, direct on a custom
-`transport` (a test fake cannot serve the protocol - note this also applies to
-transports that merely wrap the built-in one for logging; opt back in with
-`recoverable: true`). `reload`, `restart`, `plugins:restrict`, and
-`dev:mobile` always use the direct path because their success destroys the
-renderer context the recovery registry lives in, as does `command` with the
-context-destroying built-in ids (`app:reload`, `app:quit`); plugin commands
-whose handlers reload the app cannot be enumerated, so route those through
-`recoverable: false` yourself. Override per call or via `defaultExecOptions`
-with `recoverable: true | false`.
-
-When the result cannot be produced, `exec()` throws
-`ObsidianCommandDispatchError` whose `reason` names the precise transport
-state. When a lost reply (a CLI transport timeout) drove the failure, that
-`ObsidianCommandTimeoutError` is attached as `causeError`; a clean
-`still-pending` timeout - every acknowledgement succeeded and the handler
-simply has not settled - carries no cause.
-
-- `ambiguous-delivery`: no dispatch attempt was acknowledged and no in-app
-  record appeared; the command may or may not have started, and cannot have
-  run twice.
-- `context-reset`: the renderer context was reset while an attempt was in
-  flight; whether the command executed before the reset is unknowable.
-- `still-pending`: the command is confirmed running in-app but has not settled
-  within the deadline.
-- `undelivered`: the dispatch shim could not be installed; the command was
-  never dispatched and did not run, so retrying is safe.
-
-## Layer Boundaries
-
-- `vault` stays filesystem-only. If the behavior depends on Obsidian parsing or
-  workspace state, it does not belong there.
-- `sandbox.readNote()` parses file content only. It does not imply that
-  Obsidian has indexed the note.
-- `obsidian.metadata.*` reads metadata-cache state, which is the right layer
-  for frontmatter synchronization and race-sensitive tests.
-- `obsidian.dev.eval()` is the escape hatch. Prefer the higher-level metadata,
-  sandbox, wait, plugin, and matcher helpers first, and use
-  `obsidian.dev.evalJson()` when you need structured JSON-safe results.
-
-## Migration Notes
-
-- Keep using `obsidian.dev.eval()` for the raw escape hatch semantics.
-- Use `obsidian.dev.evalJson()` when you want JSON-safe typed results and
-  `DevEvalError` stack details.
-- Use `obsidian.metadata.*` for metadata-cache synchronization, including notes
-  created under `sandbox.path(...)`.
-- Prefer `sandbox.writeNote()` over hand-built YAML strings when the test is
-  describing note content rather than string formatting.
-- Prefer `plugin.updateDataAndReload()` or `plugin.withPatchedData()` over open-
-  coded patch/reload/restore sequences.
-
-## Regression Matrix
-
-- Metadata waits cover delayed file-cache population and frontmatter
-  synchronization after note writes.
-- Failure artifacts capture active note content, parsed frontmatter, recent
-  console/notices/runtime errors, and workspace snapshots.
-- Lifecycle cleanup restores tracked plugin data before disabling plugins,
-  removes sandbox content and clears the in-app lock marker before releasing
-  the vault lock, and surfaces marker-clear failures instead of swallowing them.
-
-## End-To-End Workflow
-
-Putting it together, a realistic plugin test usually looks like this:
-
-```ts
-import { expect } from "vite-plus/test";
-import { createPluginTest } from "obsidian-e2e/vitest";
-import "obsidian-e2e/matchers";
-
-const test = createPluginTest({
-  vault: "dev",
-  pluginId: "my-plugin",
-  pluginFilter: "community",
-  seedPluginData: {
-    macros: [],
-  },
-  seedVault: {
-    "fixtures/template.md": "Hello from template",
-    "Inbox/Today.md": "# Today\n",
-  },
-});
-
-test("runs a seeded workflow end to end", async ({ obsidian, plugin, vault }) => {
-  await expect(obsidian).toHaveCommand("my-plugin:run");
-  await expect(plugin).toHavePluginData({
-    macros: [],
-  });
-
-  if (await obsidian.command("my-plugin:run").exists()) {
-    await obsidian.command("my-plugin:run").run();
-  }
-
-  await obsidian.open({
-    path: "Inbox/Today.md",
-  });
-
-  await expect(obsidian).toHaveActiveFile("Inbox/Today.md");
-  await expect(vault).toHaveFile("fixtures/template.md");
-
-  const headers = await obsidian.dev.dom({
-    all: true,
-    selector: ".workspace-tab-header-inner-title",
-    text: true,
-  });
-
-  expect(headers).toContain("Today");
-});
-```
-
-That pattern keeps tests readable:
-
-- use `createPluginTest()` when one plugin is the main subject under test
-- seed only the files and plugin data needed for that case
-- prefer Obsidian-aware matchers over ad hoc CLI parsing
-- drop to `obsidian.dev.*` only when filesystem and command assertions are not enough
-
-## Notes
-
-- The test helpers work against any running Obsidian the CLI can reach. The
-  instance runner is optional and only starts and isolates that Obsidian.
-- It is designed for real Obsidian-backed integration and e2e flows, not for
-  mocked unit tests.
-- For CI, run the suite on Linux under Xvfb (see
-  [Headless Linux](#headless-linux-xvfb--docker--ci)). macOS cannot run
-  Obsidian without a visible window.
+obsidian-e2e is MIT-licensed. It is an independent project, not affiliated with or endorsed by Obsidian.
