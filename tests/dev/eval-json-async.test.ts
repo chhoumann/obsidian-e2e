@@ -313,14 +313,20 @@ describe("runEvalJsonAsync poll timing", () => {
     expect(times.at(-1)).toBeLessThan(10);
   });
 
-  it("settles at one poll every 100 ms while an operation stays pending", async () => {
-    const { times, result } = await pollTimes("new Promise(() => {})", 2_000);
+  it("doubles the wait up to 100 ms while an operation stays pending", async () => {
+    const { times, result } = await pollTimes("new Promise(() => {})", 500);
 
     expect((result as DevEvalAsyncError).reason).toBe("still-pending");
-    const late = times.filter((time) => time >= 1_000);
-    expect(late.slice(1).map((time, index) => time - late[index]!)).toEqual(
-      Array.from({ length: late.length - 1 }, () => 100),
+    expect(times).toEqual([0, 1, 3, 7, 15, 31, 63, 127, 227, 327, 427]);
+  });
+
+  it("waits 100 ms after a failed poll even when earlier polls showed the operation pending", async () => {
+    const { times } = await pollTimes("new Promise(() => {})", 450, (index) =>
+      index > 2 ? "fail-undelivered" : undefined,
     );
+
+    // The polls at 0 and 1 ms succeed; the one at 3 ms is the first to fail.
+    expect(times).toEqual([0, 1, 3, 103, 203, 303, 403]);
   });
 
   it.each([
