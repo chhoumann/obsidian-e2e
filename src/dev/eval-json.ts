@@ -203,8 +203,8 @@ export async function runEvalJsonAsync<T>(
     ...commandOptions(budgetMs),
     recoverable: false,
   });
-  const pause = async () => {
-    await sleep(Math.max(0, Math.min(ASYNC_EVAL_POLL_INTERVAL_MS, deadline - Date.now())));
+  const pause = async (intervalMs = ASYNC_EVAL_POLL_INTERVAL_MS) => {
+    await sleep(Math.max(0, Math.min(intervalMs, deadline - Date.now())));
   };
   const fail = (reason: DevEvalAsyncFailureReason, message: string, causeError?: unknown) =>
     new DevEvalAsyncError(`${message} (nonce ${nonce})`, reason, nonce, causeError);
@@ -214,6 +214,7 @@ export async function runEvalJsonAsync<T>(
   // leaves delivery unknown and the idempotent poll phase below doubles as the
   // probe. Never resending is what makes exactly-once execution literal.
   let confirmed = false;
+  let pendingPolls = 0;
   let lastError: unknown;
 
   const kickoffFrame = createEvalJsonFrame();
@@ -271,6 +272,10 @@ export async function runEvalJsonAsync<T>(
         }
         return unwrapEvalJsonEnvelope<T>(entry.envelope);
       }
+      // Most operations finish within milliseconds, so start with short waits.
+      // Failed commands keep the full interval: Obsidian may be struggling.
+      await pause(Math.min(ASYNC_EVAL_POLL_INTERVAL_MS, 2 ** pendingPolls++));
+      continue;
     }
 
     await pause();

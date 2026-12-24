@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { createObsidianClient } from "../../src/core/client";
 import {
@@ -275,6 +275,83 @@ describe("runEvalJsonAsync", () => {
     await expect(
       runEvalJsonAsync(dev, "await Promise.resolve({ path: 'note.md' })"),
     ).resolves.toEqual({ path: "note.md" });
+  });
+});
+
+describe("runEvalJsonAsync poll timing", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Runs `code` and returns the milliseconds at which each poll was sent. */
+  async function pollTimes(
+    code: string,
+    timeoutMs: number,
+    behavior: (index: number) => CommandBehavior = () => undefined,
+  ) {
+    const start = Date.now();
+    const times: number[] = [];
+    const { dev } = createInAppEmulator(({ code: command, index }) => {
+      if (index > 0 && !command.includes("delete registry[")) times.push(Date.now() - start);
+      return behavior(index);
+    });
+    const settled = runEvalJsonAsync(dev, code, { timeoutMs }).catch((error) => error);
+    await vi.advanceTimersByTimeAsync(timeoutMs);
+    return { times, result: await settled };
+  }
+
+  it("returns an operation that finishes in a few milliseconds without a full poll interval", async () => {
+    const { times, result } = await pollTimes(
+      "new Promise((resolve) => setTimeout(() => resolve('saved'), 5))",
+      1_000,
+    );
+
+    expect(result).toBe("saved");
+    expect(times.at(-1)).toBeLessThan(10);
+  });
+
+  it("settles at one poll every 100 ms while an operation stays pending", async () => {
+    const { times, result } = await pollTimes("new Promise(() => {})", 2_000);
+
+    expect((result as DevEvalAsyncError).reason).toBe("still-pending");
+    const late = times.filter((time) => time >= 1_000);
+    expect(late.slice(1).map((time, index) => time - late[index]!)).toEqual(
+      Array.from({ length: late.length - 1 }, () => 100),
+    );
+  });
+
+  it.each([
+    ["the kickoff and every poll fail", (): CommandBehavior => "fail-undelivered"],
+    [
+      "polls fail after a confirmed kickoff",
+      (index: number): CommandBehavior => (index > 0 ? "fail-undelivered" : undefined),
+    ],
+  ])("waits 100 ms between polls when %s", async (_name, behavior) => {
+    const { times } = await pollTimes("new Promise(() => {})", 450, behavior);
+
+    expect(times).toEqual([0, 100, 200, 300, 400]);
+  });
+
+  it("waits 100 ms between polls while a lost kickoff has not appeared", async () => {
+    const start = Date.now();
+    const times: number[] = [];
+    const dev: Pick<ObsidianDevHandle, "evalRaw"> = {
+      async evalRaw(code) {
+        if (code.includes("{state:'pending'}")) {
+          throw new ObsidianCommandTimeoutError("obsidian", ["eval"], 10);
+        }
+        times.push(Date.now() - start);
+        return (0, eval)(code) as string;
+      },
+    };
+    const settled = runEvalJsonAsync(dev, "1", { timeoutMs: 450 }).catch((error) => error);
+    await vi.advanceTimersByTimeAsync(450);
+
+    expect(((await settled) as DevEvalAsyncError).reason).toBe("ambiguous-delivery");
+    expect(times).toEqual([0, 100, 200, 300, 400]);
   });
 });
 
