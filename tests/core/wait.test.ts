@@ -23,6 +23,19 @@ describe("waitForValue", () => {
     expect(result).toBe("ready");
   });
 
+  test("pauses between attempts when the caller sets no interval", async () => {
+    let attempts = 0;
+    const sleeps: number[] = [];
+
+    await waitForValue(() => ++attempts > 3, {
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    expect(sleeps).toEqual([100, 100, 100]);
+  });
+
   test("throws a timeout error with context", async () => {
     await expect(
       waitForValue(async () => false, {

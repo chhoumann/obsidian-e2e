@@ -47,6 +47,14 @@ import type { CommandTransport, ExecOptions, ExecResult, ObsidianArg } from "./t
  */
 export const DISPATCH_COMMAND = "__obsidian-e2e:dispatch";
 
+/**
+ * Reads a dispatch's state. Answered by the shim, never by Obsidian's
+ * dispatcher: that logs each command it receives, and a pending `eval` returns
+ * whatever was logged while it ran as part of its own output.
+ */
+const POLL_COMMAND = "__obsidian-e2e:poll";
+const NONCE_PREFIX = "nonce=";
+
 const DISPATCH_REGISTRY = "__obsidianE2EDispatch";
 const DISPATCH_POLL_INTERVAL_MS = 100;
 const DISPATCH_POLL_MAX_INTERVAL_MS = 1_000;
@@ -163,7 +171,9 @@ export function buildDispatchShimCode(installId: string): string {
   return [
     "(()=>{",
     `const existing=globalThis.${DISPATCH_REGISTRY};`,
-    "if(existing){return {installId:existing.installId};}",
+    // An app kept open across an upgrade can hold a shim that cannot answer
+    // polls. Wrapping it keeps its own dispatches working.
+    "if(existing?.polls){return {installId:existing.installId};}",
     "const handleCli=window.handleCli;",
     "if(typeof handleCli!=='function'){return {installId:null};}",
     `const installId=${JSON.stringify(installId)};`,
@@ -173,6 +183,7 @@ export function buildDispatchShimCode(installId: string): string {
     // can still resend its nonce. Pending entries are never evicted.
     `const evictExpired=()=>{const now=Date.now();for(const [nonce,entry] of ops){if(entry.state==='done'&&entry.expiresAt<now){ops.delete(nonce);}}};`,
     "window.handleCli=(argv)=>{",
+    `if(Array.isArray(argv)&&argv.length===2&&argv[0]===${JSON.stringify(POLL_COMMAND)}){const entry=ops.get(String(argv[1]).slice(${NONCE_PREFIX.length}));return Promise.resolve(JSON.stringify({installId,state:entry?.state??'missing',reply:entry?.reply??null}));}`,
     `if(!Array.isArray(argv)||argv.length!==2||argv[0]!==${JSON.stringify(DISPATCH_COMMAND)}||typeof argv[1]!=='string'||!argv[1].startsWith(${JSON.stringify(PAYLOAD_PREFIX)})){return handleCli(argv);}`,
     "let payload;",
     `try{payload=JSON.parse(argv[1].slice(${PAYLOAD_PREFIX.length}));}catch(error){return Promise.resolve(JSON.stringify({installId,state:'done',reply:'Error: obsidian-e2e dispatch payload was not valid JSON'}));}`,
@@ -199,23 +210,25 @@ export function buildDispatchShimCode(installId: string): string {
     "if(entry.state==='done'){return Promise.resolve(JSON.stringify({installId,state:'done',reply:entry.reply}));}",
     "return new Promise((resolve)=>{const answer=()=>resolve(JSON.stringify(entry.state==='done'?{installId,state:'done',reply:entry.reply}:{installId,state:'pending'}));const timer=setTimeout(answer,Math.max(0,entry.graceEndsAtMs-Date.now()));entry.settled.then(()=>{clearTimeout(timer);answer();});});",
     "};",
-    `globalThis.${DISPATCH_REGISTRY}={installId,ops};`,
+    `globalThis.${DISPATCH_REGISTRY}={installId,ops,polls:true};`,
     "return {installId};",
     "})()",
   ].join("");
 }
 
-/** Pure read; safe to repeat after any lost or failed reply. */
-function buildDispatchPollCode(nonce: string): string {
-  return [
-    "(()=>{",
-    `const shim=globalThis.${DISPATCH_REGISTRY};`,
-    "if(!shim){return null;}",
-    `const entry=shim.ops.get(${JSON.stringify(nonce)})??null;`,
-    "if(!entry){return {installId:shim.installId,state:'missing',reply:null};}",
-    "return {installId:shim.installId,state:entry.state,reply:entry.state==='done'?entry.reply:null};",
-    "})()",
-  ].join("");
+/** Parse a poll's stdout; `null` means the shim is gone. Throws on any other reply. */
+function parseDispatchPoll(stdout: string): DispatchPollResult | null {
+  if (stdout.includes(`"${POLL_COMMAND}" not found`)) return null;
+  const parsed: unknown = JSON.parse(stdout);
+  if (
+    isRecord(parsed) &&
+    typeof parsed.installId === "string" &&
+    (typeof parsed.reply === "string" || parsed.reply === null) &&
+    (parsed.state === "done" || parsed.state === "missing" || parsed.state === "pending")
+  ) {
+    return { installId: parsed.installId, reply: parsed.reply, state: parsed.state };
+  }
+  throw new Error(`Unrecognized dispatch poll reply: ${stdout}`);
 }
 
 function buildDispatchArgvPayload(
@@ -353,8 +366,8 @@ export async function runRecoverableArgv(
     timeoutMs: budget(),
   });
 
-  // Direct evals used by install and polls. They bypass exec() on purpose:
-  // routing them through the recoverable path would recurse.
+  // Direct evals used by install. They bypass exec() on purpose: routing them
+  // through the recoverable path would recurse.
   const directDev = {
     evalRaw: async (code: string, evalOptions: ExecOptions = {}) => {
       const result = await ctx.transport({
@@ -379,6 +392,16 @@ export async function runRecoverableArgv(
       directArgv,
       causeError,
     );
+
+  /** Pure read; safe to repeat after any lost or failed reply. */
+  const poll = async (options: ExecOptions): Promise<DispatchPollResult | null> => {
+    const result = await ctx.transport({
+      ...options,
+      argv: [`vault=${ctx.vault}`, POLL_COMMAND, `${NONCE_PREFIX}${nonce}`],
+      bin: ctx.bin,
+    });
+    return parseDispatchPoll(result.stdout);
+  };
 
   let lastError: unknown;
 
@@ -504,13 +527,7 @@ export async function runRecoverableArgv(
     const observe = async () => {
       await delay(Math.min(DISPATCH_POLL_INTERVAL_MS, remaining()), undefined, { signal: scope });
       scope.throwIfAborted();
-      return {
-        poll: await runEvalJson<DispatchPollResult | null>(
-          directDev,
-          buildDispatchPollCode(nonce),
-          { ...internalOptions(), signal: scope },
-        ),
-      };
+      return { observed: await poll({ ...internalOptions(), signal: scope }) };
     };
     try {
       const send = ctx
@@ -550,8 +567,8 @@ export async function runRecoverableArgv(
       );
       try {
         const result = await sendOrObserve(payload);
-        if ("poll" in result) {
-          observed = result.poll;
+        if ("observed" in result) {
+          observed = result.observed;
           unknownFateAttempts++;
         } else {
           const { attempt } = result;
@@ -629,26 +646,19 @@ export async function runRecoverableArgv(
 
     if (remaining() <= 0 && observed === undefined) break;
     try {
-      const poll =
-        observed !== undefined
-          ? observed
-          : await runEvalJson<DispatchPollResult | null>(
-              directDev,
-              buildDispatchPollCode(nonce),
-              internalOptions(),
-            );
+      const entry = observed !== undefined ? observed : await poll(internalOptions());
 
-      if (poll === null || poll.installId !== installId) {
+      if (entry === null || entry.installId !== installId) {
         throw contextReset(installId);
       }
 
-      if (poll.state === "done" && poll.reply !== null) {
-        return complete(poll.reply);
+      if (entry.state === "done" && entry.reply !== null) {
+        return complete(entry.reply);
       }
 
-      if (poll.state === "pending") {
+      if (entry.state === "pending") {
         confirmedRunning = true;
-      } else if (poll.state === "missing" && !confirmedRunning) {
+      } else if (entry.state === "missing" && !confirmedRunning) {
         // Same generation and no registry entry: the attempt provably never
         // dispatched (a delayed duplicate that fires later is dedup'd by the
         // nonce). Resend.

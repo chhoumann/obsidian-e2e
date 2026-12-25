@@ -83,6 +83,12 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
   const dispatchReplies: string[] = [];
   const requests: string[][] = [];
   let behaviorFor: (request: ExecuteRequest) => RequestBehavior = () => undefined;
+  // Obsidian logs every command its own dispatcher receives, and a pending
+  // `eval` returns what was logged while it ran ahead of its result.
+  const pendingEvalLogs = new Set<string[]>();
+  const logReceived = (argv: string[]) => {
+    for (const log of pendingEvalLogs) log.push(`Received CLI command ${JSON.stringify(argv)}`);
+  };
 
   const serveThroughHandleCli = async (command: string, tokens: string[]): Promise<string> => {
     // Fall back to the unwrapped dispatcher when a test removed
@@ -120,6 +126,7 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
     }
 
     if (command === "eval") {
+      logReceived([command, ...tokens]);
       const code = (tokens[0] ?? "").slice("code=".length);
       const output = (await (0, eval)(code)) as string;
       return createExecResult(request.bin, request.argv, output);
@@ -181,6 +188,13 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
     },
     realHandleCli,
     requests,
+    runCapturingEval: async (ms: number) => {
+      const log: string[] = [];
+      pendingEvalLogs.add(log);
+      await sleep(ms);
+      pendingEvalLogs.delete(log);
+      return [...log, "=> done"].join("\n");
+    },
     setBehavior: (next: (request: ExecuteRequest) => RequestBehavior) => {
       behaviorFor = next;
     },
@@ -190,6 +204,10 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
 
 function dispatchRequests(requests: string[][]): string[][] {
   return requests.filter((argv) => argv[1] === DISPATCH_COMMAND);
+}
+
+function pollRequests(requests: string[][]): string[][] {
+  return requests.filter((argv) => argv[1] === "__obsidian-e2e:poll");
 }
 
 function installRequests(requests: string[][]): string[][] {
@@ -300,6 +318,30 @@ describe("runRecoverableExec via client.exec", () => {
     expect(calls).toBe(1);
   }, 2000);
 
+  it("keeps status polls out of the output of a pending eval", async () => {
+    const harness = createDispatchHarness({ eval: () => harness.runCapturingEval(450) });
+
+    const result = await harness.createClient().exec("eval", { code: "slow()" });
+
+    expect(result.stdout).toBe("=> done\n");
+    expect(pollRequests(harness.requests).length).toBeGreaterThan(0);
+  });
+
+  it("wraps a shim from a release whose polls were evals", async () => {
+    const harness = createDispatchHarness({
+      slow: async () => {
+        await sleep(300);
+        return "ran";
+      },
+    });
+    const globals = globalThis as MutableGlobal;
+    globals[SHIM_GLOBAL] = { installId: "earlier-release", ops: new Map() };
+
+    const result = await harness.createClient().exec("slow", {}, { timeoutMs: 2_000 });
+
+    expect(result.stdout).toBe("ran\n");
+  });
+
   it("recovers a reply lost after the command executed - exactly once", async () => {
     let runs = 0;
     const harness = createDispatchHarness({
@@ -365,6 +407,7 @@ describe("runRecoverableExec via client.exec", () => {
       queueMicrotask(() => {
         const globals = globalThis as MutableGlobal;
         delete globals[SHIM_GLOBAL];
+        globals.handleCli = harness.realHandleCli;
       });
       return "drop-reply";
     });
@@ -394,8 +437,10 @@ describe("runRecoverableExec via client.exec", () => {
         return undefined;
       }
       // The context reset that produced the frame-disposal reply also wipes
-      // the shim registry.
-      delete (globalThis as MutableGlobal)[SHIM_GLOBAL];
+      // the shim.
+      const globals = globalThis as MutableGlobal;
+      delete globals[SHIM_GLOBAL];
+      globals.handleCli = harness.realHandleCli;
       return "frame-disposed";
     });
     const client = harness.createClient();
@@ -473,11 +518,8 @@ describe("runRecoverableExec via client.exec", () => {
       if (request.argv[1] === DISPATCH_COMMAND) {
         return "delay-request";
       }
-      // Polls fail too, but only after the shim install succeeded.
-      if (request.argv[1] === "eval" && installRequests(harness.requests).length >= 1) {
-        return (request.argv[2] ?? "").includes("window.handleCli") ? undefined : "timeout";
-      }
-      return undefined;
+      // Polls fail too, but the shim install succeeds.
+      return pollRequests([request.argv]).length ? "timeout" : undefined;
     });
     const client = harness.createClient();
 

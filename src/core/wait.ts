@@ -2,6 +2,9 @@ import { WaitForTimeoutError } from "./errors";
 import type { WaitForOptions } from "./types";
 
 import { deadlineSignal, untilAborted, remainingOptions, withDeadline } from "./deadline";
+/** Most attempts start an Obsidian CLI process, so an unpaced wait keeps the app busy. */
+const DEFAULT_INTERVAL_MS = 100;
+
 export interface WaitAttemptContext {
   readonly signal: AbortSignal;
   readonly remainingMs: number;
@@ -41,7 +44,7 @@ export async function waitForValue<T>(
   options: WaitForValueOptions = {},
 ): Promise<T> {
   options = remainingOptions(options);
-  const intervalMs = Math.max(0, options.intervalMs ?? 0);
+  const intervalMs = Math.max(0, options.intervalMs ?? DEFAULT_INTERVAL_MS);
   const timeoutMs = Math.max(0, options.timeoutMs ?? Infinity);
   const catchErrors = options.catchErrors ?? true;
   const now = options.now ?? Date.now;
