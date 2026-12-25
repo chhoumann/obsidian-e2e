@@ -5,7 +5,7 @@ import path from "node:path";
 import { afterEach, describe, expect, test } from "vite-plus/test";
 
 import { resolveRunnerConfig } from "../../src/runner/config";
-import type { EnsureResult } from "../../src/runner/ensure";
+import { ensureObsidianInstance, type EnsureResult } from "../../src/runner/ensure";
 import {
   type ChildProcessLike,
   type CliDependencies,
@@ -346,6 +346,59 @@ describe("spawnObsidian", () => {
       spawn: makeSpawn({ code: 2, signal: null }),
     });
     expect(explicit).toBe(2);
+  });
+});
+
+describe("--timeout", () => {
+  async function startNeverReady(argv: string[]) {
+    const { streams, stdout, stderr } = makeStreams();
+    const worktree = await createTempDir(tempDirectories, "cli-timeout-");
+    const profileRoot = await createTempDir(tempDirectories, "cli-timeout-profiles-");
+    const stopped: string[] = [];
+    const result = runObsidianE2ECli([argv[0]!, "--profile-root", profileRoot, ...argv.slice(1)], {
+      cwd: worktree,
+      stdout,
+      stderr,
+      loadRunnerConfig: configLoader({ pluginId: "quickadd" }),
+      ensureObsidianInstance: (options, config, deps) =>
+        ensureObsidianInstance(options, config, {
+          ...deps,
+          assertObsidianMeetsMinAppVersion: async () => ({
+            appVersion: "1.13.0",
+            installerVersion: null,
+            minAppVersion: "1.0.0",
+          }),
+          provisionVault: async () => (await stubEnsure(options, config)).provision,
+          launchObsidianInstance: async () => {},
+          trustVaultAndVerifyPlugin: async () => true,
+        }),
+      stopInstance: async (instancePath) => {
+        stopped.push(instancePath);
+        return { instancePath, pids: [], terminated: [], killed: [], removed: true };
+      },
+      exec: { socketExists: async () => false },
+      spawn: makeSpawn({ code: 0, signal: null }),
+    });
+    return { profileRoot, result, stopped, streams };
+  }
+
+  test.for(["start", "run"])("%s fails with the reason and stops the instance", async (command) => {
+    const { profileRoot, result, stopped, streams } = await startNeverReady([
+      command,
+      "--timeout",
+      "200",
+    ]);
+
+    await expect(result).rejects.toThrow(
+      /Timed out waiting for Obsidian to open .+ Last result: waiting for the obsidian-cli socket to appear/,
+    );
+    expect(stopped).toEqual([expect.stringContaining(profileRoot)]);
+    expect(streams.out.join("")).not.toContain("Waiting");
+  });
+
+  test("rejects a value that is not a number", async () => {
+    const { result } = await startNeverReady(["start", "--timeout", "soon"]);
+    await expect(result).rejects.toThrow("--timeout expects a number, got soon");
   });
 });
 

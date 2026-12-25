@@ -1,7 +1,9 @@
 import { deadlineSignal } from "../core/deadline";
 import { createDispatchState } from "../core/dispatch";
+import { ObsidianCommandTimeoutError } from "../core/errors";
 import type { ObsidianExecDependencies } from "./launch";
 import {
+  InstanceTimeoutError,
   isInstanceReady as realIsInstanceReady,
   launchObsidianInstance as realLaunchObsidianInstance,
   reloadPlugin as realReloadPlugin,
@@ -21,6 +23,9 @@ import type {
   ResolvedRunnerConfig,
 } from "./types";
 import { assertObsidianMeetsMinAppVersion as realAssertObsidianMeetsMinAppVersion } from "./version-guard";
+
+/** Slower than any healthy start, which takes about 3 s, so only a stuck one speaks up. */
+const PROGRESS_INTERVAL_MS = 5_000;
 
 /**
  * Every function {@link ensureObsidianInstance} orchestrates is injectable so the
@@ -44,6 +49,8 @@ export interface EnsureDependencies {
   stampInstanceMarkerAppVersion?: typeof realStampInstanceMarkerAppVersion;
   /** Human progress output; defaults to a no-op so the orchestration stays quiet under test. */
   log?: (message: string) => void;
+  /** Says what a bring-up is still waiting for, and why; defaults to a no-op. */
+  progress?: (message: string) => void;
   /** Child-process / socket / timing boundary threaded into every launcher call. */
   exec?: ObsidianExecDependencies;
   /** Injectable version-guard inputs so tests never scan the real host config dir. */
@@ -73,11 +80,65 @@ export interface EnsureResult {
  * no later caller can forget it. Reads the previous marker BEFORE prepare rewrites
  * it, so the reuse guard can compare the running instance's launch-time app
  * version against the version we just resolved.
+ * An `exec.timeoutMs` that runs out rejects with {@link InstanceTimeoutError}.
  */
 export async function ensureObsidianInstance(
   options: InstanceOptions,
   config: ResolvedRunnerConfig,
   deps: EnsureDependencies = {},
+): Promise<EnsureResult> {
+  const now = deps.exec?.now ?? Date.now;
+  const startedAt = now();
+  const timeoutMs = deps.exec?.timeoutMs;
+  const deadline = startedAt + (timeoutMs ?? Infinity);
+  let waitingFor = "the vault and profile";
+  let lastResult = "";
+  const reason = () => `Last result: ${lastResult || "no answer"}`;
+  const exec: ObsidianExecDependencies = {
+    ...deps.exec,
+    signal: deadlineSignal(timeoutMs, deps.exec?.signal),
+    get timeoutMs() {
+      return Number.isFinite(deadline) ? Math.max(0, deadline - now()) : undefined;
+    },
+    dispatchState: deps.exec?.dispatchState ?? createDispatchState(),
+    onPending: (result) => {
+      // The deadline kills the probe in flight. Keep the result that explains the wait.
+      if (now() < deadline && !exec.signal?.aborted) lastResult = result;
+    },
+  };
+  const progress = setInterval(() => {
+    const seconds = Math.round((now() - startedAt) / 1000);
+    deps.progress?.(`Waiting for ${waitingFor} (${seconds} s). ${reason()}`);
+  }, PROGRESS_INTERVAL_MS);
+
+  try {
+    return await bringUp(options, config, deps, exec, (next) => {
+      waitingFor = next;
+      lastResult = "";
+    });
+  } catch (error) {
+    // Timers can fire a moment before the clock reaches the deadline, so the
+    // clock alone does not tell whether the limit ended a step.
+    const expired =
+      error instanceof InstanceTimeoutError ||
+      error instanceof ObsidianCommandTimeoutError ||
+      exec.signal?.aborted ||
+      now() >= deadline;
+    if (!expired || deps.exec?.signal?.aborted) throw error;
+    throw new InstanceTimeoutError(`Timed out waiting for ${waitingFor}. ${reason()}`, {
+      cause: error,
+    });
+  } finally {
+    clearInterval(progress);
+  }
+}
+
+async function bringUp(
+  options: InstanceOptions,
+  config: ResolvedRunnerConfig,
+  deps: EnsureDependencies,
+  exec: ObsidianExecDependencies,
+  waitFor: (what: string) => void,
 ): Promise<EnsureResult> {
   const provisionVault = deps.provisionVault ?? realProvisionVault;
   const prepareObsidianProfile = deps.prepareObsidianProfile ?? realPrepareObsidianProfile;
@@ -92,16 +153,6 @@ export async function ensureObsidianInstance(
   const stampInstanceMarkerAppVersion =
     deps.stampInstanceMarkerAppVersion ?? realStampInstanceMarkerAppVersion;
   const log = deps.log ?? (() => {});
-  const now = deps.exec?.now ?? Date.now;
-  const deadline = now() + (deps.exec?.timeoutMs ?? Infinity);
-  const exec: ObsidianExecDependencies = {
-    ...deps.exec,
-    signal: deadlineSignal(deps.exec?.timeoutMs, deps.exec?.signal),
-    get timeoutMs() {
-      return Number.isFinite(deadline) ? Math.max(0, deadline - now()) : undefined;
-    },
-    dispatchState: deps.exec?.dispatchState ?? createDispatchState(),
-  };
 
   exec.signal?.throwIfAborted();
   // Read the marker BEFORE prepare rewrites it: prepare preserves the recorded
@@ -159,7 +210,10 @@ export async function ensureObsidianInstance(
     vaultPath: options.vaultPath,
   };
 
+  const { vaultName } = options;
+  const plugin = `plugin "${config.pluginId}" to load in ${vaultName}`;
   let reused = false;
+  waitFor(`the running Obsidian to answer for ${vaultName}`);
   if (await isInstanceReady(readyTarget, exec)) {
     if (!options.skipVersionGuard) {
       assertWarmInstanceAppVersion(
@@ -171,6 +225,7 @@ export async function ensureObsidianInstance(
     }
     // Reload BEFORE verify so a rebuilt main.js of the same app version takes
     // effect instead of the bundle the warm instance loaded earlier.
+    waitFor(plugin);
     await reloadPlugin(readyTarget, config.pluginId, exec);
     reused = true;
   } else {
@@ -183,13 +238,15 @@ export async function ensureObsidianInstance(
       profileRoot: options.profileRoot,
       instancePath: options.instancePath,
     };
+    waitFor(`Obsidian to open ${vaultName}`);
     exec.signal?.throwIfAborted();
-    if (now() >= deadline) throw new Error("Instance deadline expired before launch");
+    if (exec.timeoutMs === 0) throw new Error("Instance deadline expired before launch");
     await launchObsidianInstance(launchTarget, exec);
     await waitForInstanceReady(readyTarget, exec);
     await stampInstanceMarkerAppVersion(options.instancePath, resolvedAppVersion);
   }
 
+  waitFor(plugin);
   await trustVaultAndVerifyPlugin(readyTarget, config.readyProbe, exec);
 
   return {

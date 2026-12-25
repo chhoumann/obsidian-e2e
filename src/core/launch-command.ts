@@ -72,25 +72,28 @@ interface XvfbOptions {
 }
 
 // Without -f, xvfb-run makes a temp dir whose EXIT trap does not run on SIGTERM.
-const AUTH_FILE = "Xauthority";
+export const AUTH_FILE = "Xauthority";
 const RESTORE_AUTH_AND_CWD = 'export XAUTHORITY="$1" && cd "$2" && shift 2 && exec "$@"';
 
 export function withXvfb(command: LaunchCommand, options: XvfbOptions): LaunchCommand {
   const useXvfb = options.xvfb ?? (options.platform === "linux" && !command.env.DISPLAY);
   if (!useXvfb) return command;
+  const authFile = path.join(options.authDir, AUTH_FILE);
   return {
     file: "xvfb-run",
     args: [
       "-a",
       "-f",
-      AUTH_FILE,
+      // xvfb-run passes this on unquoted, and it is the only trace of the instance
+      // in Xvfb's command line, by which `stop` finds a display whose xvfb-run died.
+      /^[\w./-]+$/.test(authFile) ? authFile : AUTH_FILE,
       "-s",
       `-screen 0 ${options.screen ?? DEFAULT_XVFB_SCREEN}`,
       "/bin/sh",
       "-c",
       RESTORE_AUTH_AND_CWD,
       "sh",
-      path.join(options.authDir, AUTH_FILE),
+      authFile,
       command.cwd ?? process.cwd(),
       command.file,
       ...command.args,
@@ -98,8 +101,7 @@ export function withXvfb(command: LaunchCommand, options: XvfbOptions): LaunchCo
     // Marks a private display nothing else draws on: `record --backend auto`
     // only picks x11grab there (see detectX11Target).
     env: withoutWayland({ ...command.env, [DEDICATED_DISPLAY_ENV]: "1" }),
-    // xvfb-run passes Xvfb `-auth $AUTHFILE` unquoted, which splits a path with
-    // spaces, so it runs here with a relative auth file.
+    // Where the relative auth file of a path with spaces resolves.
     cwd: options.authDir,
   };
 }

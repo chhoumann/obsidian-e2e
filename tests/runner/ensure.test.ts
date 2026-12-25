@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vite-plus/test";
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 
 import { resolveRunnerConfig } from "../../src/runner/config";
 import {
@@ -6,6 +6,7 @@ import {
   type EnsureDependencies,
   guardWarmInstance,
 } from "../../src/runner/ensure";
+import { InstanceTimeoutError } from "../../src/runner/launch";
 import type { InstanceMarker, InstanceOptions, ResolvedRunnerConfig } from "../../src/runner/types";
 
 const CONFIG: ResolvedRunnerConfig = resolveRunnerConfig({ pluginId: "quickadd" });
@@ -116,6 +117,100 @@ function makeDeps(config: {
   };
   return { deps, rec };
 }
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe("ensureObsidianInstance waiting", () => {
+  /** An instance that runs, but whose readiness probe never answers `true`. */
+  function neverReady() {
+    const { deps } = makeDeps({ marker: null, ready: false });
+    delete deps.trustVaultAndVerifyPlugin;
+    const progress: string[] = [];
+    const execFile = async (_file: string, args: readonly string[]) => ({
+      stdout: args.includes("eval") ? "=> false" : "",
+      stderr: "",
+    });
+    return {
+      deps: { ...deps, progress: (line: string) => progress.push(line) },
+      execFile,
+      progress,
+    };
+  }
+
+  test("a limit that runs out names what was not ready and why", async () => {
+    const { deps, execFile } = neverReady();
+
+    await expect(
+      ensureObsidianInstance(makeOptions(), CONFIG, {
+        ...deps,
+        exec: { execFile, timeoutMs: 250 },
+      }),
+    ).rejects.toThrow(
+      'Timed out waiting for plugin "quickadd" to load in quickadd-tree. Last result: => false',
+    );
+  });
+
+  test("a limit that runs out during a command that never answers still names the step", async () => {
+    const { deps } = neverReady();
+    const execFile = (
+      _file: string,
+      _args: readonly string[],
+      options?: { signal?: AbortSignal },
+    ) =>
+      new Promise<never>((_, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(options.signal?.reason));
+      });
+
+    await expect(
+      ensureObsidianInstance(makeOptions(), CONFIG, {
+        ...deps,
+        exec: { execFile, timeoutMs: 100 },
+      }),
+    ).rejects.toThrow(
+      'Timed out waiting for plugin "quickadd" to load in quickadd-tree. Last result: no answer',
+    );
+  });
+
+  test("a wait that gives up a moment before the limit still counts as the limit", async () => {
+    const { deps } = makeDeps({ marker: null, ready: false });
+    deps.trustVaultAndVerifyPlugin = async () => {
+      throw new InstanceTimeoutError("Plugin did not become available");
+    };
+
+    await expect(
+      ensureObsidianInstance(makeOptions(), CONFIG, { ...deps, exec: { timeoutMs: 60_000 } }),
+    ).rejects.toThrow('Timed out waiting for plugin "quickadd" to load');
+  });
+
+  test("without a limit it keeps waiting and says what for", async () => {
+    vi.useFakeTimers();
+    const { deps, execFile, progress } = neverReady();
+    const controller = new AbortController();
+    let settled = false;
+    const start = ensureObsidianInstance(makeOptions(), CONFIG, {
+      ...deps,
+      exec: { execFile, signal: controller.signal },
+    }).finally(() => {
+      settled = true;
+    });
+    start.catch(() => {});
+
+    await vi.advanceTimersByTimeAsync(120_000);
+
+    expect(settled).toBe(false);
+    expect(progress[0]).toBe(
+      'Waiting for plugin "quickadd" to load in quickadd-tree (5 s). Last result: => false',
+    );
+    expect(progress).toHaveLength(24);
+
+    controller.abort(new Error("stopped by the caller"));
+    await expect(start).rejects.toThrow("stopped by the caller");
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(progress).toHaveLength(24);
+  });
+});
 
 describe("ensureObsidianInstance", () => {
   test("launch-fresh branch: launch + wait + stamp, no reload, then verify", async () => {

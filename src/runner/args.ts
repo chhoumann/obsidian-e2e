@@ -39,6 +39,12 @@ export const SHARED_BOOLEAN_OPTIONS: Record<string, string> = {
   "--help": "help",
 };
 
+export function parseNumber(flag: string, value: string): number {
+  const number = Number(value);
+  if (!Number.isFinite(number)) throw new Error(`${flag} expects a number, got ${value}`);
+  return number;
+}
+
 export function parseArgs(argv: string[], spec: ArgsParserSpec): ParsedArgs {
   const options: Record<string, string | boolean> = {};
 
