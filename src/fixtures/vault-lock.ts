@@ -4,13 +4,11 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 
+import { remainingOptions, untilAborted, deadlineSignal } from "../core/deadline.ts";
 import type { ObsidianClient } from "../core/types";
 import type { SharedVaultLockOptions } from "./types";
 
 const DEFAULT_HEARTBEAT_MS = 2_000;
-const DEFAULT_STALE_MS = 15_000;
-const DEFAULT_TIMEOUT_MS = 60_000;
-const DEFAULT_WAIT_INTERVAL_MS = 500;
 const DEFAULT_LOCK_ROOT = path.join(os.tmpdir(), "obsidian-e2e-locks");
 const LOCK_METADATA_FILE = "lock.json";
 const APP_LOCK_KEY = "__obsidianE2ELock";
@@ -65,6 +63,9 @@ interface HeldVaultRunLock {
 export async function acquireVaultRunLock(
   options: AcquireVaultRunLockOptions,
 ): Promise<VaultRunLock> {
+  options = remainingOptions(options);
+  const signal = deadlineSignal(options.timeoutMs, options.signal);
+  const deadline = Date.now() + (options.timeoutMs ?? Infinity);
   const lockDir = path.join(
     options.lockRoot ?? DEFAULT_LOCK_ROOT,
     createVaultLockKey(options.vaultPath),
@@ -79,9 +80,13 @@ export async function acquireVaultRunLock(
     pending;
     pending = pendingAcquisitions.get(lockDir)
   ) {
-    await pending.catch(() => {});
+    await untilAborted(
+      pending.catch(() => {}),
+      signal,
+    );
   }
 
+  options.signal?.throwIfAborted();
   const heldLock = heldLocks.get(lockDir);
 
   if (heldLock && !heldLock.released) {
@@ -91,7 +96,10 @@ export async function acquireVaultRunLock(
 
   // Removed on success and failure alike: a settled entry left in the map
   // would make the join loop above spin forever.
-  const acquisition = acquireLockDir(lockDir, options).finally(() => {
+  const acquisition = acquireLockDir(lockDir, {
+    ...options,
+    timeoutMs: Math.max(0, deadline - Date.now()),
+  }).finally(() => {
     pendingAcquisitions.delete(lockDir);
   });
   pendingAcquisitions.set(lockDir, acquisition);
@@ -105,8 +113,9 @@ async function acquireLockDir(
     heartbeatMs = DEFAULT_HEARTBEAT_MS,
     lockRoot = DEFAULT_LOCK_ROOT,
     onBusy = "wait",
-    staleMs = DEFAULT_STALE_MS,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
+    staleMs = Infinity,
+    timeoutMs = Infinity,
+    signal,
     vaultName,
     vaultPath,
   }: AcquireVaultRunLockOptions,
@@ -121,7 +130,7 @@ async function acquireLockDir(
     hostname: os.hostname(),
     ownerId,
     pid: process.pid,
-    staleMs,
+    staleMs: Number.isFinite(staleMs) ? staleMs : 0,
     vaultName,
     vaultPath,
   };
@@ -131,6 +140,7 @@ async function acquireLockDir(
   const startedAt = Date.now();
 
   while (true) {
+    signal?.throwIfAborted();
     try {
       await mkdir(lockDir);
       try {
@@ -180,7 +190,8 @@ async function acquireLockDir(
         );
       }
 
-      await sleep(Math.min(DEFAULT_WAIT_INTERVAL_MS, heartbeatMs));
+      const pause = sleep(Math.min(heartbeatMs, timeoutMs - (Date.now() - startedAt)));
+      await (signal ? untilAborted(pause, signal) : pause);
       if (!currentLock.isStale && currentLock.metadata.ownerId) {
         vaultLockEvents.emit("waited", currentLock.metadata.ownerId);
       }
@@ -234,7 +245,7 @@ export async function clearVaultRunLockMarker(obsidian: ObsidianClient): Promise
 
 export async function inspectVaultRunLock({
   lockRoot = DEFAULT_LOCK_ROOT,
-  staleMs = DEFAULT_STALE_MS,
+  staleMs = Infinity,
   vaultPath,
 }: Pick<
   AcquireVaultRunLockOptions,
@@ -428,11 +439,7 @@ async function reclaimStaleLockDir(
 
   const actual = await readLockState(reclaimDir);
   const stillStale =
-    actual === null ||
-    isLockStale(actual, staleMs) ||
-    (expectedStale.ownerId !== "" &&
-      actual.ownerId === expectedStale.ownerId &&
-      actual.heartbeatAt === expectedStale.heartbeatAt);
+    actual === null || (actual.ownerId === expectedStale.ownerId && isLockStale(actual, staleMs));
 
   if (stillStale) {
     await rm(reclaimDir, { force: true, recursive: true });
@@ -477,7 +484,7 @@ async function readLockState(lockDir: string): Promise<VaultRunLockMetadata | nu
       hostname: "",
       ownerId: "",
       pid: 0,
-      staleMs: DEFAULT_STALE_MS,
+      staleMs: 0,
       vaultName: "",
       vaultPath: "",
     };
@@ -521,7 +528,21 @@ function isAlreadyExistsError(error: unknown): boolean {
 }
 
 function isLockStale(metadata: VaultRunLockMetadata, staleMs: number): boolean {
-  return Date.now() - metadata.heartbeatAt > staleMs;
+  const age = Date.now() - metadata.heartbeatAt;
+  if (
+    metadata.hostname === os.hostname() &&
+    Number.isSafeInteger(metadata.pid) &&
+    metadata.pid > 0
+  ) {
+    try {
+      process.kill(metadata.pid, 0);
+      return false;
+    } catch (error) {
+      return errorHasCode(error, "ESRCH") && (!Number.isFinite(staleMs) || age > staleMs);
+    }
+  }
+  // Foreign hosts cannot be probed. Only an explicit lease authorizes takeover.
+  return age > staleMs;
 }
 
 async function writeMetadataAtomic(

@@ -23,10 +23,6 @@ import { privateHomeEnv } from "../env/resolve-env";
 import { ensureSecureDir } from "./security";
 import type { ReadyProbe } from "./types";
 
-const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
-const DEFAULT_READY_TIMEOUT_MS = 30_000;
-const DEFAULT_READY_INTERVAL_MS = 500;
-const READY_PROBE_TIMEOUT_MS = 5_000;
 const CLI_SOCKET_FILE = ".obsidian-cli.sock";
 // sockaddr_un.sun_path holds 108 bytes, including the terminating NUL.
 const MAX_LINUX_SOCKET_PATH_BYTES = 107;
@@ -37,6 +33,7 @@ export interface ExecFileResult {
 }
 
 export interface ExecFileRunOptions {
+  signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
   encoding?: BufferEncoding;
   recoverable?: boolean;
@@ -57,6 +54,7 @@ export type SpawnDetachedFn = (
 ) => Promise<void>;
 
 export interface ObsidianExecDependencies {
+  signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
   execFile?: ExecFileFn;
   transport?: CommandTransport;
@@ -104,7 +102,8 @@ const defaultExecFile: ExecFileFn = async (file, args, options = {}) => {
     argv: [...args],
     bin: file,
     env: options.env,
-    timeoutMs: options.timeout ?? DEFAULT_COMMAND_TIMEOUT_MS,
+    signal: options.signal,
+    timeoutMs: options.timeout,
   });
   return { stdout: result.stdout, stderr: result.stderr };
 };
@@ -161,6 +160,7 @@ function resolveTransport(deps?: ObsidianExecDependencies): CommandTransport {
         encoding: "utf8",
         env: request.env,
         timeout: request.timeoutMs,
+        signal: request.signal,
       });
       return {
         argv: request.argv,
@@ -203,7 +203,7 @@ function obsidianEnv(
   return privateHomeEnv(target.obsidianHome, deps?.env ?? process.env, resolvePlatform(deps));
 }
 
-/** Run the `obsidian` CLI against the isolated HOME via core transport/dispatch with a bounded timeout. */
+/** Run the `obsidian` CLI against the isolated HOME under the caller deadline. */
 export async function execObsidian(
   target: ObsidianExecTarget,
   args: readonly string[],
@@ -212,8 +212,14 @@ export async function execObsidian(
 ): Promise<ExecFileResult> {
   const transport = resolveTransport(deps);
   const env = execOptions.env ?? obsidianEnv(target, deps);
-  const timeoutMs = Math.max(1, execOptions.timeout ?? DEFAULT_COMMAND_TIMEOUT_MS);
+  const budget = Math.min(execOptions.timeout ?? Infinity, deps?.timeoutMs ?? Infinity);
+  const timeoutMs = Number.isFinite(budget) ? budget : undefined;
 
+  const signal =
+    execOptions.signal && deps?.signal
+      ? AbortSignal.any([execOptions.signal, deps.signal])
+      : (execOptions.signal ?? deps?.signal);
+  signal?.throwIfAborted();
   const firstArg = args[0];
   if (firstArg?.startsWith("vault=") && args.length >= 2) {
     const vault = firstArg.slice("vault=".length);
@@ -231,7 +237,7 @@ export async function execObsidian(
           vault,
         },
         commandArgv,
-        { env, timeoutMs },
+        { env, timeoutMs, signal },
       );
       return { stdout: result.stdout, stderr: result.stderr };
     }
@@ -241,6 +247,7 @@ export async function execObsidian(
     argv: [...args],
     bin: target.obsidianBin,
     env,
+    signal,
     timeoutMs,
   });
   return { stdout: result.stdout, stderr: result.stderr };
@@ -272,6 +279,7 @@ export async function launchObsidianInstance(
   target: LaunchTarget,
   deps?: ObsidianExecDependencies,
 ): Promise<void> {
+  deps?.signal?.throwIfAborted();
   const secureOptions = deps && "currentUid" in deps ? { currentUid: deps.currentUid } : {};
   await ensureSecureDir(target.profileRoot, secureOptions);
   await ensureSecureDir(target.instancePath, secureOptions);
@@ -308,6 +316,7 @@ export async function launchObsidianInstance(
       },
       { platform, authDir: target.instancePath },
     );
+    deps?.signal?.throwIfAborted();
     await (deps?.spawnDetached ?? defaultSpawnDetached)(command.file, command.args, {
       env: command.env,
       cwd: command.cwd,
@@ -329,7 +338,7 @@ export async function launchObsidianInstance(
       "--args",
       ...isolatedProfileArgs(target.userDataPath, platform),
     ],
-    { env: obsidianEnv(target, deps) },
+    { env: obsidianEnv(target, deps), signal: deps?.signal, timeout: deps?.timeoutMs },
   );
 }
 
@@ -348,10 +357,11 @@ export async function isInstanceReady(
       target,
       [`vault=${target.vaultName}`, "vault", "info=path"],
       deps,
-      { recoverable: false, timeout: READY_PROBE_TIMEOUT_MS },
+      { recoverable: false, timeout: deps?.timeoutMs },
     );
     return path.resolve(stdout.trim()) === path.resolve(target.vaultPath);
   } catch {
+    deps?.signal?.throwIfAborted();
     return false;
   }
 }
@@ -366,8 +376,8 @@ export async function waitForInstanceReady(
   deps?: ObsidianExecDependencies,
 ): Promise<string> {
   const expectedPath = path.resolve(target.vaultPath);
-  const timeoutMs = deps?.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
-  const intervalMs = deps?.intervalMs ?? DEFAULT_READY_INTERVAL_MS;
+  const timeoutMs = deps?.timeoutMs;
+  const intervalMs = deps?.intervalMs;
   let lastError = "";
 
   try {
@@ -384,7 +394,7 @@ export async function waitForInstanceReady(
             deps,
             {
               recoverable: false,
-              timeout: Math.max(1, Math.min(READY_PROBE_TIMEOUT_MS, remainingMs)),
+              timeout: Number.isFinite(remainingMs) ? remainingMs : undefined,
             },
           );
           const actualPath = path.resolve(stdout.trim());
@@ -398,6 +408,7 @@ export async function waitForInstanceReady(
       },
       {
         intervalMs,
+        signal: deps?.signal,
         message: `Obsidian instance readiness for ${target.vaultName}`,
         now: resolveNow(deps),
         sleep: resolveSleep(deps),
@@ -427,7 +438,7 @@ export async function reloadPlugin(
     target,
     [`vault=${target.vaultName}`, "plugin:reload", `id=${pluginId}`],
     deps,
-    { timeout: deps?.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS },
+    { timeout: deps?.timeoutMs },
   );
 }
 
@@ -462,7 +473,7 @@ async function waitForRenderer(
   failure: string,
   deps?: ObsidianExecDependencies,
 ): Promise<void> {
-  const timeoutMs = deps?.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
+  const timeoutMs = deps?.timeoutMs;
   // A renderer reload takes a few hundred ms, so poll finer than launch readiness.
   const intervalMs = deps?.intervalMs ?? 100;
   const probeArgs = [`vault=${target.vaultName}`, "eval", `code=${condition}`];
@@ -474,7 +485,7 @@ async function waitForRenderer(
         try {
           const { stdout } = await execObsidian(target, probeArgs, deps, {
             recoverable: false,
-            timeout: Math.max(1, Math.min(READY_PROBE_TIMEOUT_MS, remainingMs)),
+            timeout: Number.isFinite(remainingMs) ? remainingMs : undefined,
           });
           // Suffix match: tolerate a CLI that echoes the expression before the result.
           if (stdout.trim().endsWith("=> true")) return true;
@@ -487,6 +498,7 @@ async function waitForRenderer(
       },
       {
         intervalMs,
+        signal: deps?.signal,
         message: `${failure} in ${target.vaultName}`,
         now: resolveNow(deps),
         sleep: resolveSleep(deps),
@@ -517,9 +529,9 @@ export async function trustVaultAndVerifyPlugin(
 ): Promise<boolean> {
   const now = resolveNow(deps);
   const sleep = resolveSleep(deps);
-  const timeoutMs = deps?.timeoutMs ?? DEFAULT_READY_TIMEOUT_MS;
-  const intervalMs = deps?.intervalMs ?? DEFAULT_READY_INTERVAL_MS;
-  const deadline = now() + timeoutMs;
+  const timeoutMs = deps?.timeoutMs;
+  const intervalMs = deps?.intervalMs;
+  const deadline = now() + (timeoutMs ?? Infinity);
   const remainingBudget = () => Math.max(0, deadline - now());
 
   const restrictSentAt = Date.now();
@@ -527,7 +539,7 @@ export async function trustVaultAndVerifyPlugin(
     target,
     [`vault=${target.vaultName}`, "plugins:restrict", "off"],
     deps,
-    { timeout: Math.max(1, Math.min(DEFAULT_COMMAND_TIMEOUT_MS, remainingBudget())) },
+    { timeout: remainingBudget() },
   );
   if (/Reloading/i.test(restrict.stdout)) {
     await waitForRenderer(
@@ -549,7 +561,7 @@ export async function trustVaultAndVerifyPlugin(
       async ({ remainingMs }) => {
         try {
           const { stdout } = await execObsidian(target, probeArgs, deps, {
-            timeout: Math.max(1, Math.min(READY_PROBE_TIMEOUT_MS, remainingMs)),
+            timeout: Number.isFinite(remainingMs) ? remainingMs : undefined,
           });
           if (stdout.includes(readyProbe.match)) return true;
           lastError = stdout.trim();
@@ -561,6 +573,7 @@ export async function trustVaultAndVerifyPlugin(
       },
       {
         intervalMs,
+        signal: deps?.signal,
         message: `plugin availability in ${target.vaultName}`,
         now,
         sleep,

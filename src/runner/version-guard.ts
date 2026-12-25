@@ -1,3 +1,4 @@
+import { constants as bufferLimits } from "node:buffer";
 import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -126,24 +127,42 @@ export async function readAsarPackageVersion(asarPath: string): Promise<string |
   try {
     handle = await fs.open(asarPath, "r");
     const head = Buffer.alloc(16);
-    await handle.read(head, 0, 16, 0);
+    const { size: archiveSize } = await handle.stat();
+    if ((await handle.read(head, 0, 16, 0)).bytesRead !== 16) return null;
     const headerPickleLength = head.readUInt32LE(4);
-    const jsonLength = head.readUInt32LE(12);
-    if (!Number.isInteger(jsonLength) || jsonLength <= 0 || jsonLength > 64 * 1024 * 1024) {
+    // Pickle encodes string lengths as signed int32. Both JSON documents
+    // must also fit in a JS string before we allocate a buffer for either.
+    const jsonLength = head.readInt32LE(12);
+    if (
+      head.readUInt32LE(0) !== 4 ||
+      head.readUInt32LE(8) !== headerPickleLength - 4 ||
+      jsonLength <= 0 ||
+      jsonLength > bufferLimits.MAX_STRING_LENGTH ||
+      headerPickleLength !== 8 + Math.ceil(jsonLength / 4) * 4 ||
+      8 + headerPickleLength > archiveSize
+    ) {
       return null;
     }
     const dataBase = 8 + headerPickleLength;
     const headerBuf = Buffer.alloc(jsonLength);
-    await handle.read(headerBuf, 0, jsonLength, 16);
+    if ((await handle.read(headerBuf, 0, jsonLength, 16)).bytesRead !== jsonLength) return null;
     const header: unknown = JSON.parse(headerBuf.toString("utf8"));
     const files = isRecord(header) ? header.files : undefined;
     const entry = isRecord(files) ? files["package.json"] : undefined;
     if (!isRecord(entry)) return null;
     const size = Number(entry.size);
     const offset = Number(entry.offset);
-    if (!Number.isFinite(size) || !Number.isFinite(offset) || size <= 0) return null;
+    if (
+      !Number.isSafeInteger(size) ||
+      !Number.isSafeInteger(offset) ||
+      size <= 0 ||
+      size > bufferLimits.MAX_STRING_LENGTH ||
+      offset < 0 ||
+      dataBase + offset + size > archiveSize
+    )
+      return null;
     const fileBuf = Buffer.alloc(size);
-    await handle.read(fileBuf, 0, size, dataBase + offset);
+    if ((await handle.read(fileBuf, 0, size, dataBase + offset)).bytesRead !== size) return null;
     const parsed: unknown = JSON.parse(fileBuf.toString("utf8"));
     const version = isRecord(parsed) ? parsed.version : undefined;
     return typeof version === "string" ? version : null;

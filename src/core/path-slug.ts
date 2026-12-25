@@ -1,3 +1,4 @@
+export const NAME_MAX = 255;
 export interface SanitizePathSegmentOptions {
   fallback?: string;
   maxLength?: number;

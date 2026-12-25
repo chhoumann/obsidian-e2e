@@ -1,10 +1,9 @@
 import { WaitForTimeoutError } from "./errors";
 import type { WaitForOptions } from "./types";
 
-const DEFAULT_INTERVAL_MS = 100;
-const DEFAULT_TIMEOUT_MS = 5_000;
-
+import { deadlineSignal, untilAborted, remainingOptions, withDeadline } from "./deadline";
 export interface WaitAttemptContext {
+  readonly signal: AbortSignal;
   readonly remainingMs: number;
 }
 
@@ -20,8 +19,19 @@ export interface WaitForValueOptions extends WaitForOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-export async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
+export async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+  });
 }
 
 export async function waitForValue<T>(
@@ -30,12 +40,17 @@ export async function waitForValue<T>(
   ) => Promise<T | false | null | undefined> | T | false | null | undefined,
   options: WaitForValueOptions = {},
 ): Promise<T> {
-  const intervalMs = Math.max(0, options.intervalMs ?? DEFAULT_INTERVAL_MS);
-  const timeoutMs = Math.max(0, options.timeoutMs ?? DEFAULT_TIMEOUT_MS);
+  options = remainingOptions(options);
+  const intervalMs = Math.max(0, options.intervalMs ?? 0);
+  const timeoutMs = Math.max(0, options.timeoutMs ?? Infinity);
   const catchErrors = options.catchErrors ?? true;
   const now = options.now ?? Date.now;
-  const wait = options.sleep ?? sleep;
+
   const deadline = now() + timeoutMs;
+  const signal = deadlineSignal(
+    options.now && options.now !== Date.now ? undefined : timeoutMs,
+    options.signal,
+  );
 
   let lastError: unknown;
 
@@ -43,11 +58,21 @@ export async function waitForValue<T>(
     const remainingMs = Math.max(0, deadline - now());
 
     try {
-      const result = await fn({ remainingMs });
+      options.signal?.throwIfAborted();
+      const result = await untilAborted(
+        Promise.resolve(
+          withDeadline(Number.isFinite(remainingMs) ? remainingMs : undefined, signal, () =>
+            fn({ remainingMs, signal }),
+          ),
+        ),
+        signal,
+      );
       if (result !== false && result !== null && result !== undefined) {
         return result;
       }
     } catch (error) {
+      options.signal?.throwIfAborted();
+      if (signal.aborted) break;
       if (!catchErrors) {
         throw error;
       }
@@ -59,8 +84,14 @@ export async function waitForValue<T>(
       break;
     }
 
-    if (intervalMs > 0) {
-      await wait(Math.min(intervalMs, remainingAfter));
+    const delay = Math.min(intervalMs, remainingAfter);
+    try {
+      if (options.sleep) await untilAborted(options.sleep(delay), signal);
+      else await sleep(delay, signal);
+    } catch (error) {
+      options.signal?.throwIfAborted();
+      if (!signal.aborted) throw error;
+      break;
     }
   } while (now() < deadline);
 

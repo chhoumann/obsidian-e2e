@@ -4,8 +4,6 @@ import { constants } from "node:os";
 import { ObsidianCommandError, ObsidianCommandTimeoutError } from "./errors";
 import type { CommandTransport, ExecuteRequest, ExecResult } from "./types";
 
-const DEFAULT_TIMEOUT_MS = 30_000;
-
 /**
  * Vitest stops a forks worker with SIGTERM, whose default action skips timers
  * and `exit` handlers, so a client still in flight would outlive the worker.
@@ -51,8 +49,10 @@ export const executeCommand: CommandTransport = async ({
   bin,
   cwd,
   env,
-  timeoutMs = DEFAULT_TIMEOUT_MS,
+  timeoutMs,
+  signal,
 }: ExecuteRequest): Promise<ExecResult> => {
+  signal?.throwIfAborted();
   const child = spawn(bin, argv, {
     cwd,
     env,
@@ -72,19 +72,31 @@ export const executeCommand: CommandTransport = async ({
   });
 
   const exitCode = await new Promise<number>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-      reject(new ObsidianCommandTimeoutError(bin, argv, timeoutMs));
-    }, timeoutMs);
-
-    child.on("error", (error) => {
+    let timedOut = false;
+    const abort = () => child.kill("SIGKILL");
+    signal?.addEventListener("abort", abort, { once: true });
+    const timer =
+      timeoutMs === undefined || !Number.isFinite(timeoutMs)
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            abort();
+          }, timeoutMs);
+    const cleanup = () => {
       clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    };
+    child.on("error", (error) => {
+      cleanup();
       reject(error);
     });
 
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      resolve(shellExitCode(code, signal));
+    child.on("close", (code, exitSignal) => {
+      cleanup();
+      if (signal?.aborted) reject(signal.reason);
+      else if (timedOut && timeoutMs !== undefined)
+        reject(new ObsidianCommandTimeoutError(bin, argv, timeoutMs));
+      else resolve(shellExitCode(code, exitSignal));
     });
   });
 

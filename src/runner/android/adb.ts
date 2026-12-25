@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 
 import { WaitForTimeoutError, commandErrorMessage } from "../../core/errors";
+import { deadlineSignal } from "../../core/deadline";
 import { waitForValue } from "../../core/wait";
 import type { ExecFileFn } from "../launch";
 import type { ResolvedAndroidConfig } from "../types";
@@ -16,9 +17,11 @@ const BOOT_POLL_INTERVAL_MS = 2_000;
  * The process/timing boundary every adb helper runs through, injected so the
  * whole module is table-testable with fakes. `spawnDetached` exists because the
  * emulator is the one child that must outlive us (fire-and-forget with its
- * output redirected to a log file); everything else is a bounded `execFile`.
+ * output redirected to a log file); other commands inherit the caller signal.
  */
 export interface AdbDependencies {
+  signal?: AbortSignal;
+  intervalMs?: number;
   execFile: ExecFileFn;
   spawnDetached?: (file: string, args: readonly string[], logPath: string) => Promise<void>;
   now?: () => number;
@@ -62,10 +65,11 @@ export async function adb(
   target: AdbTarget,
   args: readonly string[],
   deps: AdbDependencies,
-  timeout = 30_000,
+  timeout?: number,
 ): Promise<string> {
   const { stdout } = await deps.execFile(target.adbBin, ["-s", target.serial, ...args], {
-    timeout,
+    timeout: Number.isFinite(timeout) ? timeout : undefined,
+    signal: deps.signal,
   });
   return stdout.trim();
 }
@@ -75,7 +79,7 @@ export function adbShell(
   target: AdbTarget,
   command: string,
   deps: AdbDependencies,
-  timeout = 30_000,
+  timeout?: number,
 ): Promise<string> {
   return adb(target, ["shell", command], deps, timeout);
 }
@@ -92,7 +96,7 @@ export async function findEmulatorSerial(
   const { execFile } = resolveDeps(deps);
   let stdout: string;
   try {
-    ({ stdout } = await execFile(config.adbBin, ["devices"], { timeout: 15_000 }));
+    ({ stdout } = await execFile(config.adbBin, ["devices"], { signal: deps.signal }));
   } catch (error) {
     throw new Error(
       `Cannot run ${config.adbBin} devices: ${commandErrorMessage(error)}. ` +
@@ -123,6 +127,7 @@ export async function ensureEmulator(
   deps: AdbDependencies,
   log: (message: string) => void = () => {},
 ): Promise<string> {
+  deps = { ...deps, signal: deadlineSignal(config.bootTimeoutMs, deps.signal) };
   const { spawnDetached, now, sleep } = resolveDeps(deps);
 
   const running = await findEmulatorSerial(config, deps);
@@ -144,7 +149,7 @@ export async function ensureEmulator(
             { adbBin: config.adbBin, serial },
             "getprop sys.boot_completed",
             deps,
-            Math.max(1, Math.min(30_000, remainingMs)),
+            remainingMs,
           ).catch(() => "");
           if (booted === "1") return serial;
         }
@@ -152,7 +157,8 @@ export async function ensureEmulator(
       },
       {
         catchErrors: false,
-        intervalMs: BOOT_POLL_INTERVAL_MS,
+        signal: deps.signal,
+        intervalMs: deps.intervalMs ?? BOOT_POLL_INTERVAL_MS,
         message: `Android emulator boot for AVD "${config.avd}"`,
         now,
         sleep,
@@ -182,7 +188,7 @@ export async function installApk(
   apkPath: string,
   deps: AdbDependencies,
 ): Promise<void> {
-  const out = await adb(target, ["install", "-r", apkPath], deps, 180_000);
+  const out = await adb(target, ["install", "-r", apkPath], deps);
   if (!out.includes("Success")) {
     throw new Error(`adb install ${apkPath} failed: ${out}`);
   }
@@ -195,8 +201,7 @@ export async function installApk(
  * callers must (re-)forward AFTER this.
  */
 export async function ensureAdbRoot(target: AdbTarget, deps: AdbDependencies): Promise<void> {
-  const { sleep } = resolveDeps(deps);
-  const out = await adb(target, ["root"], deps, 30_000).catch((error) => {
+  const out = await adb(target, ["root"], deps).catch((error) => {
     throw new Error(`adb root failed: ${commandErrorMessage(error)}`);
   });
   if (out.includes("cannot run as root")) {
@@ -206,8 +211,7 @@ export async function ensureAdbRoot(target: AdbTarget, deps: AdbDependencies): P
     );
   }
   // adbd restarts; wait for the device to come back before the next command.
-  await sleep(1_000);
-  await adb(target, ["wait-for-device"], deps, 30_000);
+  await adb(target, ["wait-for-device"], deps);
 }
 
 /** The uid the app's files must be owned by for the webview to read them. */
@@ -233,8 +237,9 @@ async function appPid(target: AdbTarget, deps: AdbDependencies): Promise<string 
 export async function startApp(
   target: AdbTarget,
   deps: AdbDependencies,
-  timeoutMs = 60_000,
+  timeoutMs?: number,
 ): Promise<string> {
+  deps = { ...deps, signal: deadlineSignal(timeoutMs, deps.signal) };
   const { now, sleep } = resolveDeps(deps);
   await adbShell(target, `am start -n ${OBSIDIAN_PACKAGE}/.MainActivity`, deps);
 
@@ -243,19 +248,17 @@ export async function startApp(
       async ({ remainingMs }) => {
         const pid = await appPid(target, deps);
         if (pid) {
-          const sockets = await adbShell(
-            target,
-            "cat /proc/net/unix",
-            deps,
-            Math.max(1, Math.min(30_000, remainingMs)),
-          ).catch(() => "");
+          const sockets = await adbShell(target, "cat /proc/net/unix", deps, remainingMs).catch(
+            () => "",
+          );
           if (sockets.includes(`webview_devtools_remote_${pid}`)) return pid;
         }
         return false;
       },
       {
         catchErrors: false,
-        intervalMs: 1_000,
+        signal: deps.signal,
+        intervalMs: deps.intervalMs ?? BOOT_POLL_INTERVAL_MS,
         message: `Obsidian webview devtools socket on ${target.serial}`,
         now,
         sleep,

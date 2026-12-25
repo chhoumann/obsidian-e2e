@@ -1,3 +1,4 @@
+import { NAME_MAX } from "../core/path-slug";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -5,17 +6,17 @@ import { errorHasCode } from "../core/errors";
 
 /**
  * Lowercase, collapse runs of unsupported characters to `-`, trim leading and
- * trailing `-`, cap at 80 characters. Falls back to `"worktree"` when nothing
+ * trailing `-`, reserve bytes for the vault prefix. Falls back to `"worktree"` when nothing
  * usable remains. Used to derive a stable vault name from a worktree basename.
  */
-export function slugify(value: string): string {
-  return (
-    value
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 80) || "worktree"
-  );
+export function slugify(value: string, prefix = ""): string {
+  const budget = NAME_MAX - Buffer.byteLength(prefix);
+  if (budget < 1) throw new Error("Vault prefix leaves no room for a worktree name");
+  const slug = value
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return (slug || "worktree").slice(0, budget);
 }
 
 /**

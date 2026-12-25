@@ -31,7 +31,6 @@ updates:
     schedule:
       interval: weekly
       day: monday
-    open-pull-requests-limit: 10
     cooldown:
       default-days: 7
     # Upgrade these together using the exact vite alias and vitest versions

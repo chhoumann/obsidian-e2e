@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { runInNewContext } from "node:vm";
 
 import { afterEach, describe, expect, test } from "vite-plus/test";
 
@@ -474,6 +475,65 @@ describe("capture connect deadline", () => {
 });
 
 describe("capture prepare", () => {
+  test("waits for the requested dimensions and theme to coexist in a rendered frame", async () => {
+    let frames = 0;
+    const fake = await fakeClient((_method, params) => {
+      if (!expr(params).includes("const out = { width: innerWidth")) return value(true);
+      frames++;
+      return value({
+        width: frames === 1 ? 800 : 1024,
+        height: 768,
+        devicePixelRatio: 1,
+        theme: frames < 3 ? "light" : "dark",
+      });
+    });
+    const options = { width: 1024, height: 768, theme: "dark" as const, timeoutMs: 1000 };
+    await expect(prepareCapture(fake.client, options)).resolves.toMatchObject({
+      width: 1024,
+      height: 768,
+      theme: "dark",
+    });
+  });
+
+  test("aborting preparation prevents a successful stale capture", async () => {
+    const controller = new AbortController();
+    const fake = await fakeClient(() =>
+      value({ width: 1024, height: 768, theme: "light", devicePixelRatio: 1 }),
+    );
+    const options = { theme: "light" as const, signal: controller.signal };
+    controller.abort(new Error("capture cancelled"));
+    await expect(prepareCapture(fake.client, options)).rejects.toThrow("capture cancelled");
+    expect(fake.sent).toHaveLength(0);
+  });
+  test("times out with actual viewport and missing theme class before capture", async () => {
+    const { client } = await fakeClient(() => value(true));
+    const page = {
+      innerWidth: 800,
+      innerHeight: 600,
+      devicePixelRatio: 1,
+      document: { body: { classList: { contains: () => false } } },
+      window: { app: { changeTheme() {} } },
+      require: () => ({
+        remote: {
+          getCurrentWindow: () => ({
+            isFullScreen: () => false,
+            isMaximized: () => false,
+            setContentSize() {},
+          }),
+        },
+      }),
+      requestAnimationFrame: queueMicrotask,
+      setTimeout: queueMicrotask,
+    };
+    client.evaluate = async (expression) => ({ value: await runInNewContext(expression, page) });
+    const options = { width: 1024, height: 768, theme: "light" as const, timeoutMs: 50 };
+    await expect
+      .soft(prepareCapture(client, options))
+      .rejects.toThrow(/timed out.*800.*1024.*600.*768.*theme.*light/i);
+    await expect(prepareCapture(client, { ...options, width: 800, height: 600 })).rejects.toThrow(
+      /timed out.*theme.*light/i,
+    );
+  });
   test("a size-only prepare leaves the capture CSS alone; an explicit false rewrites it", async () => {
     const state = { width: 1280, height: 800, devicePixelRatio: 2, theme: "light" };
     const fake = await fakeClient((_m, params) =>
@@ -668,7 +728,7 @@ describe("CdpClient extensions", () => {
       method === "Hang.forever" ? { id: -1 } : { result: {} },
     );
     const pending = fake.client.call("Hang.forever");
-    fake.client.close();
+    await fake.client.close();
     await expect(pending).rejects.toThrow(/socket closed/);
   });
 

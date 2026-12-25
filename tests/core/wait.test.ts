@@ -4,6 +4,14 @@ import { WaitForTimeoutError } from "../../src/core/errors";
 import { waitForValue } from "../../src/core/wait";
 
 describe("waitForValue", () => {
+  test("cancels a pending observation without waiting for the probe to resolve", async () => {
+    const controller = new AbortController();
+    const options = { signal: controller.signal, timeoutMs: 100 };
+    const pending = waitForValue(() => new Promise<boolean>(() => {}), options);
+    controller.abort(new Error("stop observing"));
+    await expect(pending).rejects.toThrow("stop observing");
+  }, 1000);
+
   test("returns the first resolved value", async () => {
     let attempts = 0;
 

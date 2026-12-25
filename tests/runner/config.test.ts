@@ -126,7 +126,7 @@ describe("resolveRunnerConfig android block", () => {
       adbBin: "adb",
       emulatorBin: "emulator",
       cdpPort: 9222,
-      bootTimeoutMs: 240_000,
+      bootTimeoutMs: undefined,
     });
   });
 

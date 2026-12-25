@@ -200,9 +200,9 @@ export async function runCaptureInstance(
   };
   let received: NodeJS.Signals | undefined;
   const forward = (signal: NodeJS.Signals) => () => {
+    const repeated = received !== undefined;
     received ??= signal;
-    signalTree(signal);
-    setTimeout(() => signalTree("SIGKILL"), 5000).unref();
+    signalTree(repeated ? "SIGKILL" : signal);
   };
   const onInt = forward("SIGINT");
   const onTerm = forward("SIGTERM");

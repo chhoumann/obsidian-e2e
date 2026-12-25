@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { ObsidianClient, PluginHandle } from "../core/types";
-import { sanitizePathSegment } from "../core/path-slug";
+import { NAME_MAX, sanitizePathSegment } from "../core/path-slug";
 import { parseNoteDocument } from "../note/document";
 import { createVaultApi } from "../vault/vault";
 
@@ -96,8 +97,15 @@ export function getFailureArtifactDirectory(
   artifactsDir: string,
   task: FailureArtifactTask,
 ): string {
-  const suffix = task.id.split("_").at(-1) ?? "test";
-  return path.join(artifactsDir, `${sanitizePathSegment(task.name, { maxLength: 60 })}-${suffix}`);
+  const id = task.id.split("_").at(-1) || "test";
+  const suffix =
+    Buffer.byteLength(`test-${id}`) > NAME_MAX || /[\\/]/.test(id)
+      ? createHash("sha256").update(id).digest("hex")
+      : id;
+  return path.join(
+    artifactsDir,
+    `${sanitizePathSegment(task.name, { maxLength: NAME_MAX - Buffer.byteLength(`-${suffix}`) })}-${suffix}`,
+  );
 }
 
 export async function captureFailureArtifacts(

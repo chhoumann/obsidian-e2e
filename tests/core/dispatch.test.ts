@@ -32,6 +32,7 @@ afterEach(() => {
 
 type RequestBehavior =
   | "delay-request"
+  | "silent-reply"
   | "drop-reply"
   | "fail-exit"
   | "frame-disposed"
@@ -142,6 +143,14 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
 
     const served = serveThroughHandleCli(command, tokens);
 
+    if (behavior === "silent-reply") {
+      await served;
+      return new Promise((_, reject) =>
+        request.signal?.addEventListener("abort", () => reject(request.signal?.reason), {
+          once: true,
+        }),
+      );
+    }
     if (behavior === "drop-reply") {
       // Delivered but the reply is lost: the command keeps running in-app
       // while the CLI process dies, exactly like the real transport kill.
@@ -279,6 +288,17 @@ describe("runRecoverableExec via client.exec", () => {
         'Error: Command "no-such-command" not found. It may require a plugin to be enabled.\n',
     });
   });
+
+  it("recovers a silent CLI reply from the nonce registry while the client is still open", async () => {
+    let calls = 0;
+    const harness = createDispatchHarness({ once: () => String(++calls) });
+    harness.setBehavior((request) =>
+      request.argv[1] === DISPATCH_COMMAND ? "silent-reply" : undefined,
+    );
+    const result = await harness.createClient().exec("once", {}, { timeoutMs: 1000 });
+    expect(result.stdout).toBe("1\n");
+    expect(calls).toBe(1);
+  }, 2000);
 
   it("recovers a reply lost after the command executed - exactly once", async () => {
     let runs = 0;
@@ -534,7 +554,7 @@ describe("runRecoverableExec via client.exec", () => {
     expect(Date.now() - start).toBeLessThan(2_000);
   });
 
-  it("caps proof-gated resends with a precise undelivered failure", async () => {
+  it("retries proven non-delivery beyond eight sends until the caller deadline", async () => {
     let runs = 0;
     const harness = createDispatchHarness({
       "run-once": () => {
@@ -544,7 +564,7 @@ describe("runRecoverableExec via client.exec", () => {
     });
     // Before every dispatch attempt the renderer "reloads": the shim global
     // vanishes and handleCli reverts, so each attempt gets the deterministic
-    // not-found reply, reinstalls, and resends - forever, without the cap.
+    // not-found reply, reinstalls, and resends - until the deadline.
     harness.setBehavior((request) => {
       if (request.argv[1] === DISPATCH_COMMAND) {
         const globals = globalThis as MutableGlobal;
@@ -555,12 +575,12 @@ describe("runRecoverableExec via client.exec", () => {
     });
     const client = harness.createClient();
 
-    const error = await client.exec("run-once", {}, { timeoutMs: 30_000 }).catch((e: unknown) => e);
+    const error = await client.exec("run-once", {}, { timeoutMs: 1500 }).catch((e: unknown) => e);
 
     expect(error).toBeInstanceOf(ObsidianCommandDispatchError);
     expect((error as ObsidianCommandDispatchError).reason).toBe("undelivered");
     expect(runs).toBe(0);
-    expect(dispatchRequests(harness.requests).length).toBeLessThanOrEqual(8);
+    expect(dispatchRequests(harness.requests).length).toBeGreaterThan(8);
   });
 
   it("keeps context-destroying verbs and recoverable:false on the direct path", async () => {

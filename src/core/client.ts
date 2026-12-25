@@ -268,7 +268,7 @@ export function createObsidianClient(options: CreateObsidianClientOptions): Obsi
       );
     },
     plugin(id: string) {
-      return createPluginHandle(this, id);
+      return createPluginHandle(this, id, defaultExecOptions);
     },
     sleep(ms: number) {
       return sleep(ms);

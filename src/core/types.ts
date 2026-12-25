@@ -73,6 +73,7 @@ export interface DevDiagnostics {
 }
 
 export interface ExecOptions {
+  signal?: AbortSignal;
   allowNonZeroExit?: boolean;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
@@ -90,7 +91,8 @@ export interface ExecOptions {
   /**
    * On the direct path: the process budget for the spawned CLI command. On
    * the recoverable path: the overall deadline for the command's result;
-   * internal dispatch/poll commands run on their own short budgets.
+   * dispatch and registry reads share the remaining time. Without a timeout,
+   * the command waits for completion or cancellation.
    */
   timeoutMs?: number;
 }
@@ -156,6 +158,7 @@ export interface ExecuteRequest extends ExecOptions {
 export type CommandTransport = (request: ExecuteRequest) => Promise<ExecResult>;
 
 export interface WaitForOptions {
+  signal?: AbortSignal;
   intervalMs?: number;
   message?: string;
   timeoutMs?: number;
@@ -177,7 +180,7 @@ export interface OpenTabOptions {
   view?: string;
 }
 
-export interface PluginToggleOptions {
+export interface PluginToggleOptions extends Pick<ExecOptions, "timeoutMs" | "signal"> {
   filter?: "community" | "core";
 }
 

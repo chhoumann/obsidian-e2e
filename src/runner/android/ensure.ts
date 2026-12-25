@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { WaitForTimeoutError } from "../../core/errors";
+import { deadlineSignal } from "../../core/deadline";
 import { waitForValue } from "../../core/wait";
 import { pathExists, shellQuote } from "../fs-utils";
 import { assertRequiredPluginFiles } from "../provision";
@@ -33,9 +33,6 @@ import { CdpClient, type CdpDependencies } from "./cdp";
 export const DEVICE_VAULT_ROOT: string = `/storage/emulated/0/Android/data/${OBSIDIAN_PACKAGE}/files`;
 
 const SELECTED_VAULT_KEY = "mobile-selected-vault";
-const VAULT_OPEN_TIMEOUT_MS = 60_000;
-const VAULT_OPEN_POLL_MS = 1_000;
-
 export interface AndroidOptions {
   vaultName: string;
   worktreePath: string;
@@ -59,6 +56,8 @@ export interface AndroidEnsureResult {
  * boundary, the CDP network boundary, and human progress output.
  */
 export interface AndroidEnsureDependencies {
+  timeoutMs?: number;
+  signal?: AbortSignal;
   adb: AdbDependencies;
   cdp?: CdpDependencies;
   log?: (message: string) => void;
@@ -75,13 +74,13 @@ async function evaluate(
 ): Promise<unknown> {
   const client = await CdpClient.connect(cdpPort, deps);
   try {
-    const result = await client.evaluate(expression);
+    const result = await client.evaluate(expression, { signal: deps.signal });
     if (result.exception) {
       throw new Error(`CDP evaluation failed: ${result.exception}`);
     }
     return result.value;
   } finally {
-    client.close();
+    await client.close();
   }
 }
 
@@ -103,22 +102,13 @@ async function waitForVaultOpen(
   const now = adbDeps.now ?? (() => Date.now());
   const sleep = adbDeps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
 
-  try {
-    await waitForValue(async () => (await currentVaultName(cdpPort, cdp)) === vaultName, {
-      intervalMs: VAULT_OPEN_POLL_MS,
-      message: `vault "${vaultName}" to open`,
-      now,
-      sleep,
-      timeoutMs: VAULT_OPEN_TIMEOUT_MS,
-    });
-  } catch (error) {
-    if (error instanceof WaitForTimeoutError) {
-      throw new Error(
-        `Obsidian did not open the vault "${vaultName}" within ${VAULT_OPEN_TIMEOUT_MS}ms.`,
-      );
-    }
-    throw error;
-  }
+  await waitForValue(async () => (await currentVaultName(cdpPort, cdp)) === vaultName, {
+    intervalMs: adbDeps.intervalMs,
+    message: `vault "${vaultName}" to open`,
+    now,
+    sleep,
+    signal: cdp.signal,
+  });
 }
 
 /**
@@ -153,7 +143,6 @@ async function provisionDeviceVault(
       target,
       ["push", path.join(options.worktreePath, fileName), `${pluginPath}/${fileName}`],
       deps.adb,
-      120_000,
     );
   }
 
@@ -164,7 +153,7 @@ async function provisionDeviceVault(
   );
   if (dataOnDevice !== "yes") {
     if (options.dataPath) {
-      await adb(target, ["push", options.dataPath, `${pluginPath}/data.json`], deps.adb, 60_000);
+      await adb(target, ["push", options.dataPath, `${pluginPath}/data.json`], deps.adb);
     } else {
       const json = JSON.stringify(config.defaultData ?? {});
       await adbShell(
@@ -192,7 +181,18 @@ export async function ensureAndroidInstance(
   deps: AndroidEnsureDependencies,
 ): Promise<AndroidEnsureResult> {
   const log = deps.log ?? (() => {});
-  const cdp = deps.cdp ?? {};
+  const signal = deadlineSignal(deps.timeoutMs, deps.signal);
+  deps = {
+    ...deps,
+    adb: {
+      ...deps.adb,
+      signal: AbortSignal.any([signal, ...(deps.adb.signal ? [deps.adb.signal] : [])]),
+    },
+  };
+  const cdp = {
+    ...deps.cdp,
+    signal: AbortSignal.any([signal, ...(deps.cdp?.signal ? [deps.cdp.signal] : [])]),
+  };
   const logDir = path.join(config.profileRoot, "android");
   const vaultPath = `${DEVICE_VAULT_ROOT}/${options.vaultName}`;
 

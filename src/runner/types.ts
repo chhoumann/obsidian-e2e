@@ -36,7 +36,7 @@ export interface ResolvedAndroidConfig {
   adbBin: string;
   emulatorBin: string;
   cdpPort: number;
-  bootTimeoutMs: number;
+  bootTimeoutMs?: number;
 }
 
 /**
@@ -163,6 +163,7 @@ type ExistsFunction = (target: string) => Promise<boolean>;
 type ReadDirFunction = (dir: string) => Promise<Dirent[]>;
 
 export interface StopOptions {
+  signal?: AbortSignal;
   dryRun?: boolean;
   graceMs?: number;
   kill?: KillFunction;

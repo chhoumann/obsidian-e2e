@@ -1,3 +1,4 @@
+import { deadlineSignal } from "../core/deadline";
 import { createDispatchState } from "../core/dispatch";
 import type { ObsidianExecDependencies } from "./launch";
 import {
@@ -91,11 +92,18 @@ export async function ensureObsidianInstance(
   const stampInstanceMarkerAppVersion =
     deps.stampInstanceMarkerAppVersion ?? realStampInstanceMarkerAppVersion;
   const log = deps.log ?? (() => {});
+  const now = deps.exec?.now ?? Date.now;
+  const deadline = now() + (deps.exec?.timeoutMs ?? Infinity);
   const exec: ObsidianExecDependencies = {
     ...deps.exec,
+    signal: deadlineSignal(deps.exec?.timeoutMs, deps.exec?.signal),
+    get timeoutMs() {
+      return Number.isFinite(deadline) ? Math.max(0, deadline - now()) : undefined;
+    },
     dispatchState: deps.exec?.dispatchState ?? createDispatchState(),
   };
 
+  exec.signal?.throwIfAborted();
   // Read the marker BEFORE prepare rewrites it: prepare preserves the recorded
   // launch-time appVersion, but reading it up front keeps the reuse guard's
   // comparison independent of the prepare step's write.
@@ -175,6 +183,8 @@ export async function ensureObsidianInstance(
       profileRoot: options.profileRoot,
       instancePath: options.instancePath,
     };
+    exec.signal?.throwIfAborted();
+    if (now() >= deadline) throw new Error("Instance deadline expired before launch");
     await launchObsidianInstance(launchTarget, exec);
     await waitForInstanceReady(readyTarget, exec);
     await stampInstanceMarkerAppVersion(options.instancePath, resolvedAppVersion);

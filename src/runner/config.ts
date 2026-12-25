@@ -90,7 +90,6 @@ export function resolveRunnerConfig(
 }
 
 const DEFAULT_ANDROID_CDP_PORT = 9222;
-const DEFAULT_ANDROID_BOOT_TIMEOUT_MS = 240_000;
 
 function resolveAndroidConfig(value: unknown, source: string): ResolvedAndroidConfig | undefined {
   if (value === undefined) return undefined;
@@ -104,9 +103,7 @@ function resolveAndroidConfig(value: unknown, source: string): ResolvedAndroidCo
     emulatorBin: optionalString(value.emulatorBin, "android.emulatorBin", source) ?? "emulator",
     cdpPort:
       optionalPositiveInteger(value.cdpPort, "android.cdpPort", source) ?? DEFAULT_ANDROID_CDP_PORT,
-    bootTimeoutMs:
-      optionalPositiveInteger(value.bootTimeoutMs, "android.bootTimeoutMs", source) ??
-      DEFAULT_ANDROID_BOOT_TIMEOUT_MS,
+    bootTimeoutMs: optionalPositiveInteger(value.bootTimeoutMs, "android.bootTimeoutMs", source),
   };
 }
 

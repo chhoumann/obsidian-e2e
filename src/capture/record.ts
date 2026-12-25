@@ -186,9 +186,9 @@ interface CapturedSource {
 }
 
 interface Capture {
-  /** Finalize; every CDP call made here is time-bounded and aborts with `signal`. */
+  /** Finalize; CDP calls abort with `signal`. */
   finish(signal?: AbortSignal): Promise<CapturedSource>;
-  abort(): Promise<void>;
+  abort(signal?: AbortSignal): Promise<void>;
 }
 
 async function sleep(ms: number): Promise<void> {
@@ -204,33 +204,6 @@ function abortable<T>(step: Promise<T>, signal?: AbortSignal): Promise<T> {
     signal.addEventListener("abort", onAbort, { once: true });
     step.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
   });
-}
-
-/** A finalize-time CDP call: rejects on timeout or when `signal` aborts. */
-async function boundedCall<T>(
-  step: Promise<T>,
-  signal: AbortSignal | undefined,
-  what: string,
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`${what}: renderer did not answer within ${FINALIZE_TIMEOUT_MS} ms`)),
-      FINALIZE_TIMEOUT_MS,
-    );
-  });
-  return abortable(Promise.race([step, timeout]), signal).finally(() => clearTimeout(timer));
-}
-const FINALIZE_TIMEOUT_MS = 10_000;
-
-/** Cleanup must not hang on a renderer that stopped answering CDP. */
-const CLEANUP_TIMEOUT_MS = 3000;
-async function withinCleanupTimeout(step: Promise<unknown>): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, CLEANUP_TIMEOUT_MS);
-  });
-  await Promise.race([step.catch(() => {}), deadline]).finally(() => clearTimeout(timer));
 }
 
 /** Frames arrive ~50-170 ms after their swap time; wait for those in flight at stop. */
@@ -258,17 +231,21 @@ async function startScreencastCapture(
     );
     client.call("Page.screencastFrameAck", { sessionId }).catch(() => {});
   });
-  const stopScreencast = async () => {
-    await withinCleanupTimeout(client.call("Page.stopScreencast"));
+  const stopScreencast = async (cancel = signal) => {
+    await client.call("Page.stopScreencast", {}, { signal: cancel }).catch(() => {});
     unsubscribe();
     await Promise.all(writes);
   };
   let startSeconds: number;
   try {
-    await abortable(client.call("Page.enable"), signal);
+    await abortable(client.call("Page.enable", {}, { signal }), signal);
     startSeconds = Date.now() / 1000;
     await abortable(
-      client.call("Page.startScreencast", { format: "jpeg", quality, everyNthFrame: 1 }),
+      client.call(
+        "Page.startScreencast",
+        { format: "jpeg", quality, everyNthFrame: 1 },
+        { signal },
+      ),
       signal,
     );
   } catch (error) {
@@ -280,15 +257,15 @@ async function startScreencastCapture(
     async finish(signal) {
       const stopSeconds = Date.now() / 1000;
       await sleep(SCREENCAST_DRAIN_MS);
-      await stopScreencast();
+      await stopScreencast(signal);
       if (writeError) throw writeError;
       const kept = frames.filter((f) => f.timestamp <= stopSeconds);
       if (kept.length === 0) {
         // A static screen emits nothing; still produce an honest still video.
-        const shot = await boundedCall(
-          client.call("Page.captureScreenshot", { format: "jpeg", quality }),
-          signal,
-          "still frame",
+        const shot = await client.call(
+          "Page.captureScreenshot",
+          { format: "jpeg", quality },
+          { signal },
         );
         const file = path.join(dir, "frame-still.jpg");
         await fs.writeFile(file, Buffer.from(String(shot.data), "base64"));
@@ -425,8 +402,8 @@ async function startX11Capture(
   });
   // ffmpeg may already be gone at stop time; a failed "q" write must not crash us.
   child.stdin.on("error", () => {});
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderr = (stderr + chunk.toString()).slice(-4000);
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
   });
   let pendingLine = "";
   child.stdout.on("data", (chunk: Buffer) => {
@@ -454,21 +431,13 @@ async function startX11Capture(
     throw new Error(`x11grab exited ${code} before capturing: ${stderr.trim() || "no output"}`);
   });
   try {
-    let startupTimer: ReturnType<typeof setTimeout> | undefined;
-    const startupTimeout = new Promise<never>((_, reject) => {
-      startupTimer = setTimeout(
-        () => reject(new Error("x11grab produced no frame within 10 s")),
-        10_000,
-      );
-    });
     let onAbort: () => void = () => {};
     const aborted = new Promise<never>((_, reject) => {
       onAbort = () => reject(new Error("recording setup cancelled"));
       if (signal?.aborted) onAbort();
       signal?.addEventListener("abort", onAbort, { once: true });
     });
-    await Promise.race([firstFrame, failed, startupTimeout, aborted]).finally(() => {
-      clearTimeout(startupTimer);
+    await Promise.race([firstFrame, failed, aborted]).finally(() => {
       signal?.removeEventListener("abort", onAbort);
     });
   } catch (error) {
@@ -486,11 +455,11 @@ async function startX11Capture(
       const stopSeconds = Date.now() / 1000;
       child.stdin.end("q");
       const kill = () => child.kill("SIGKILL");
-      const timer = setTimeout(kill, 10_000);
+
       if (signal?.aborted) kill();
       signal?.addEventListener("abort", kill, { once: true });
       const code = await exited;
-      clearTimeout(timer);
+
       signal?.removeEventListener("abort", kill);
       if (signal?.aborted) throw new Error("recording cancelled");
       if (code !== 0) {
@@ -553,14 +522,13 @@ export async function startRecording(
   }
 
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "obsidian-e2e-rec-"));
-  const removeCursor = async () => {
+  const removeCursor = async (signal = options.signal) => {
     if (!options.cursor) return;
-    await withinCleanupTimeout(
-      evaluate(
-        client,
-        `window.__obsidianE2ECursor?.(); document.getElementById(${JSON.stringify(CURSOR_STYLE_ID)})?.remove(); true`,
-      ),
-    );
+    await evaluate(
+      client,
+      `window.__obsidianE2ECursor?.(); document.getElementById(${JSON.stringify(CURSOR_STYLE_ID)})?.remove(); true`,
+      signal,
+    ).catch(() => {});
   };
   const removeDir = async () => {
     if (!options.keepFrames) await fs.rm(dir, { recursive: true, force: true });
@@ -634,8 +602,8 @@ export async function startRecording(
       try {
         const source = await capture.finish(stopOptions.signal);
         clearInterval(monitor);
-        // A poll already running when the take ended still counts (bounded).
-        if (inFlightPoll) await abortable(withinCleanupTimeout(inFlightPoll), stopOptions.signal);
+        // A poll already running when the take ended still counts.
+        if (inFlightPoll) await abortable(inFlightPoll, stopOptions.signal);
         if (stopOptions.signal?.aborted) throw new Error("recording cancelled");
         if (x11Problem) {
           throw new Error(
@@ -646,23 +614,11 @@ export async function startRecording(
         if (x11 && backend === "x11") {
           // x11grab records a fixed screen region, so a window that moved,
           // resized, or became minimized/hidden/off-screen/overlapped during the
-          // take would leave wrong pixels in the video: refuse such takes. Retry
-          // briefly so a page mid-reload is not mistaken for a bad take.
-          let after: X11Target | { reason: string } | undefined;
-          for (let attempt = 0; attempt < 5 && !after; attempt += 1) {
-            // Bounded per attempt and cancellable via the stop signal.
-            let attemptTimer: ReturnType<typeof setTimeout> | undefined;
-            after = await abortable(
-              Promise.race([
-                detectX11Target(client).catch(() => undefined),
-                new Promise<undefined>((resolve) => {
-                  attemptTimer = setTimeout(() => resolve(undefined), CLEANUP_TIMEOUT_MS);
-                }),
-              ]).finally(() => clearTimeout(attemptTimer)),
-              stopOptions.signal,
-            );
-            if (!after) await sleep(300);
-          }
+          // take would leave wrong pixels in the video. Refuse unverifiable takes.
+          const after = await abortable(
+            detectX11Target(client).catch(() => undefined),
+            stopOptions.signal,
+          );
           if (!after || "reason" in after) {
             throw new Error(
               `Cannot confirm the window stayed capturable for the whole x11 take: ${
@@ -677,7 +633,7 @@ export async function startRecording(
             );
           }
         }
-        await removeCursor();
+        await removeCursor(stopOptions.signal);
         staged = await stagePartial(output);
         await runTool(
           "ffmpeg",
@@ -706,8 +662,9 @@ export async function startRecording(
         };
       } catch (error) {
         clearInterval(monitor);
-        await capture.abort().catch(() => {});
-        await removeCursor();
+        await capture.abort(stopOptions.signal).catch(() => {});
+        await removeCursor(stopOptions.signal);
+        if (stopOptions.signal?.aborted) throw new Error("recording cancelled", { cause: error });
         throw error;
       } finally {
         await staged?.discard().catch(() => {});

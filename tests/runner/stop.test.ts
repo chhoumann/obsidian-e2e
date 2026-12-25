@@ -54,6 +54,7 @@ function makeKillSpy({ alive = false }: { alive?: boolean } = {}) {
     calls.push({ pid, signal });
     // signal 0 is the liveness probe: throw ESRCH to report "dead" unless the
     // test wants the process to survive SIGTERM (to exercise the SIGKILL path).
+    if (signal === "SIGKILL") alive = false;
     if (signal === 0 && !alive) {
       throw Object.assign(new Error("no such process"), { code: "ESRCH" });
     }
@@ -180,6 +181,7 @@ describe("stopInstance", () => {
     const killed = calls.filter((c) => c.signal === "SIGKILL").map((c) => c.pid);
     expect(killed).toEqual([100, 101, 102, 103]);
     expect(result.killed).toEqual([100, 101, 102, 103]);
+    expect(calls.at(-1)?.signal).toBe(0);
   });
 
   it("dry-run reports the tree without signalling or removing", async () => {

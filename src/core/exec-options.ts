@@ -1,3 +1,4 @@
+import { remainingOptions } from "./deadline";
 import type { ExecOptions } from "./types";
 
 export function mergeExecOptions(
@@ -5,18 +6,18 @@ export function mergeExecOptions(
   overrides: ExecOptions | undefined,
 ): ExecOptions {
   if (!defaults) {
-    return overrides ? { ...overrides } : {};
+    return remainingOptions(overrides ? { ...overrides } : {});
   }
 
   if (!overrides) {
-    return { ...defaults };
+    return remainingOptions({ ...defaults });
   }
 
-  return {
+  return remainingOptions({
     ...defaults,
     ...overrides,
     env: mergeEnvironments(defaults.env, overrides.env),
-  };
+  });
 }
 
 function mergeEnvironments(
