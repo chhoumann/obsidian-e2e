@@ -7,7 +7,7 @@ const vaultLockModulePath = new URL("../../src/fixtures/vault-lock.ts", import.m
 const { acquireVaultRunLock, vaultLockEvents }: typeof import("../../src/fixtures/vault-lock") =
   await import(vaultLockModulePath.href);
 
-type VaultLockChildMode = "crash-after-acquire" | "hold";
+type VaultLockChildMode = "hold" | "hold-until-killed";
 
 const [, , modeArg, lockRoot, vaultPath, staleMsArg] = process.argv;
 
@@ -56,8 +56,9 @@ if (!mode || !lockRoot || !vaultPath) {
       type: "acquired",
     });
 
-    if (mode === "crash-after-acquire") {
-      process.exit(0);
+    if (mode === "hold-until-killed") {
+      process.stdin.resume();
+      await once(process.stdin, "end");
     }
 
     if (mode === "hold") {

@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -5,7 +6,7 @@ import { createInterface } from "node:readline";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import vm from "node:vm";
 
-import { afterEach, describe, expect, test } from "vite-plus/test";
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 
 import { createObsidianClient } from "../../src/core/client";
 import { ObsidianCommandError } from "../../src/core/errors";
@@ -15,6 +16,7 @@ import {
   inspectVaultRunLock,
   quiesceVaultRunLockHeartbeat,
   readVaultRunLockMarker,
+  vaultLockEvents,
 } from "../../src/fixtures/vault-lock";
 import {
   cleanupTempDirectories,
@@ -23,10 +25,23 @@ import {
 import { createStubObsidianClient } from "../helpers/stub-obsidian-client";
 import type { VaultLockChildEvent } from "../helpers/vault-lock-child";
 
+const renameHook = vi.hoisted(() => ({
+  around: undefined as ((from: string, run: () => Promise<void>) => Promise<void>) | undefined,
+}));
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const original = await importOriginal<typeof import("node:fs/promises")>();
+  const rename = (from: string, to: string) => {
+    const run = () => original.rename(from, to);
+    return renameHook.around ? renameHook.around(from, run) : run();
+  };
+  return { ...original, rename };
+});
+
 const tempDirectories: string[] = [];
 const childProcesses: VaultLockChildHandle[] = [];
 
 afterEach(async () => {
+  renameHook.around = undefined;
   for (const { child } of childProcesses) {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGKILL");
@@ -332,7 +347,7 @@ describe("vault lock", () => {
     const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-");
     const vaultPath = "/tmp/dev-vault";
     const staleMs = 150;
-    const crashedHolder = spawnVaultLockChild("crash-after-acquire", lockRoot, vaultPath, staleMs);
+    const crashedHolder = spawnVaultLockChild("hold-until-killed", lockRoot, vaultPath, staleMs);
     const crashedAcquired = await crashedHolder.nextEvent("acquired");
     await expectLockState(lockRoot, vaultPath, (state) => {
       expect(state).not.toBeNull();
@@ -340,7 +355,8 @@ describe("vault lock", () => {
       expect(state?.metadata.ownerId).toBe(crashedAcquired.ownerId);
     });
 
-    await expect(crashedHolder.exit).resolves.toMatchObject({ code: 0, signal: null });
+    crashedHolder.child.kill("SIGKILL");
+    await expect(crashedHolder.exit).resolves.toMatchObject({ code: null, signal: "SIGKILL" });
     await expectLockState(
       lockRoot,
       vaultPath,
@@ -547,6 +563,93 @@ describe("vault lock", () => {
     await expect(contenderB.exit).resolves.toMatchObject({ code: 0, signal: null });
   });
 
+  test("a slow takeover never exposes the lock another process just won", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-slow-");
+    const vaultPath = "/tmp/dev-vault";
+    const crashed = spawnVaultLockChild("hold-until-killed", lockRoot, vaultPath);
+    await crashed.nextEvent("acquired", 5_000);
+    crashed.child.kill("SIGKILL");
+    await crashed.exit;
+    const { lockDir } = (await inspectVaultRunLock({ lockRoot, vaultPath }))!;
+
+    // This process judges the lock stale, but another one takes it over before
+    // this one acts. A third then tries while this takeover is under way.
+    let winner!: VaultLockChildHandle;
+    const interleaved = new Promise<{ thirdWaited: Promise<VaultLockChildEvent> }>((resolve) => {
+      renameHook.around = async (from, run) => {
+        if (from !== lockDir) return run();
+        renameHook.around = undefined;
+        winner = spawnVaultLockChild("hold", lockRoot, vaultPath);
+        await winner.nextEvent("acquired", 5_000);
+        const outcome = run();
+        await outcome.catch(() => {});
+        const third = spawnVaultLockChild("hold", lockRoot, vaultPath);
+        const thirdWaited = third.nextEvent("waited", 5_000);
+        await thirdWaited.catch(() => {});
+        third.child.kill("SIGKILL");
+        await third.exit;
+        resolve({ thirdWaited });
+        return outcome;
+      };
+    });
+    const acquisition = acquireVaultRunLock({
+      heartbeatMs: 50,
+      lockRoot,
+      vaultName: "dev",
+      vaultPath,
+    });
+
+    acquisition.catch(() => {});
+
+    const { thirdWaited } = await interleaved;
+    const { metadata } = (await inspectVaultRunLock({ lockRoot, vaultPath }))!;
+    expect(metadata.pid).toBe(winner.child.pid);
+    await expect(thirdWaited).resolves.toMatchObject({ ownerId: metadata.ownerId });
+
+    winner.release();
+    await winner.nextEvent("released", 5_000);
+    await (await acquisition).release();
+  }, 20_000);
+
+  test("takes over a lock directory whose creator was killed before publishing", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-empty-");
+    const vaultPath = "/tmp/dev-vault";
+    const lockDir = path.join(lockRoot, createHash("sha256").update(vaultPath).digest("hex"));
+    await fs.mkdir(lockDir);
+    const options = { heartbeatMs: 50, lockRoot, timeoutMs: 500, vaultName: "dev", vaultPath };
+
+    // It may still be about to publish.
+    await expect(acquireVaultRunLock(options)).rejects.toThrow("Timed out waiting");
+
+    const abandonedAt = new Date(Date.now() - 16_000);
+    await fs.utimes(lockDir, abandonedAt, abandonedAt);
+    const lock = await acquireVaultRunLock(options);
+
+    await lock.release();
+  });
+
+  test("a lock won after waiting starts with a fresh heartbeat", async () => {
+    const lockRoot = await createTrackedTempDir(tempDirectories, "obsidian-e2e-locks-fresh-");
+    const vaultPath = "/tmp/dev-vault";
+    const holder = spawnVaultLockChild("hold", lockRoot, vaultPath);
+    await holder.nextEvent("acquired", 5_000);
+    const waited = once(vaultLockEvents, "waited");
+    const acquisition = acquireVaultRunLock({
+      heartbeatMs: 50,
+      lockRoot,
+      vaultName: "dev",
+      vaultPath,
+    });
+    await waited;
+
+    const releaseRequestedAt = Date.now();
+    holder.release();
+    const lock = await acquisition;
+
+    expect(lock.metadata.heartbeatAt).toBeGreaterThanOrEqual(releaseRequestedAt);
+    await lock.release();
+  });
+
   test("clearVaultRunLockMarker surfaces non-zero CLI failures instead of masking them", async () => {
     const client = createObsidianClient({
       transport: async (request) => {
@@ -581,7 +684,7 @@ describe("vault lock", () => {
   });
 });
 
-type VaultLockChildMode = "crash-after-acquire" | "hold";
+type VaultLockChildMode = "hold" | "hold-until-killed";
 
 interface VaultLockChildHandle {
   child: ChildProcessWithoutNullStreams;
