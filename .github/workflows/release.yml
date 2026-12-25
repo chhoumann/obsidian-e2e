@@ -78,6 +78,10 @@ jobs:
             echo "published=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Start FFmpeg setup
+        if: steps.registry.outputs.published != 'true'
+        run: bash .github/scripts/install-ffmpeg.sh > "$RUNNER_TEMP/ffmpeg.log" 2>&1 &
+
       - name: Setup pnpm
         if: steps.registry.outputs.published != 'true'
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1

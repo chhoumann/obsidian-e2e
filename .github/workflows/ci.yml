@@ -23,6 +23,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Start FFmpeg setup
+        run: bash .github/scripts/install-ffmpeg.sh > "$RUNNER_TEMP/ffmpeg.log" 2>&1 &
+
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 

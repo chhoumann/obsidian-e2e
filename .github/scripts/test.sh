@@ -1,20 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Only capture tests need the video tools. Overlap apt with the other files.
-install_ffmpeg() {
-  if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
-    return
-  fi
-  # Hosted runners often have usable package indexes already.
-  if ! sudo apt-get install -y --no-install-recommends ffmpeg; then
-    sudo apt-get update
-    sudo apt-get install -y --no-install-recommends ffmpeg
-  fi
-}
-
-install_ffmpeg &
-installer=$!
+# Only capture tests need the video tools. Let apt run during setup and other tests.
 pnpm exec vp test --fileParallelism --maxWorkers=4 --exclude 'tests/capture/**'
-wait "$installer"
+
+until [[ -s "$RUNNER_TEMP/ffmpeg.status" ]]; do sleep 0.2; done
+if [[ $(cat "$RUNNER_TEMP/ffmpeg.status") != 0 ]]; then
+  cat "$RUNNER_TEMP/ffmpeg.log"
+  exit 1
+fi
 pnpm exec vp test tests/capture/
