@@ -6,8 +6,11 @@ install_ffmpeg() {
   if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
     return
   fi
-  sudo apt-get update
-  sudo apt-get install -y --no-install-recommends ffmpeg
+  # Hosted runners often have usable package indexes already.
+  if ! sudo apt-get install -y --no-install-recommends ffmpeg; then
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends ffmpeg
+  fi
 }
 
 install_ffmpeg &
