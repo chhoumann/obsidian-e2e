@@ -555,20 +555,14 @@ describe("runner CLI bounded timeouts and recoverable dispatch", () => {
             `${frameEvalPayload(codeArg, JSON.stringify({ ok: true, value: { installId } }))}\n`,
           );
         }
+      }
 
-        if (codeArg.includes("__obsidianE2EDispatch") && dispatchedNonce) {
-          return createExecResult(
-            request.bin,
-            request.argv,
-            `${frameEvalPayload(
-              codeArg,
-              JSON.stringify({
-                ok: true,
-                value: { installId, reply: "Reloaded", state: "done" },
-              }),
-            )}\n`,
-          );
-        }
+      if (command === "__obsidian-e2e:poll" && rest[0] === `nonce=${dispatchedNonce}`) {
+        return createExecResult(
+          request.bin,
+          request.argv,
+          `${JSON.stringify({ installId, reply: "Reloaded", state: "done" })}\n`,
+        );
       }
 
       if (command === DISPATCH_COMMAND && payloadArg) {

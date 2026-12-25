@@ -564,8 +564,8 @@ function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture">):
       return [
         "obsidian-e2e stop [flags]",
         "",
-        "Terminate this worktree's Obsidian instance (SIGTERM, then SIGKILL for",
-        "stragglers) and remove its private profile. Safe to run when nothing is up.",
+        "Send SIGTERM to this worktree's Obsidian instance, wait for it to exit, and",
+        "remove its private profile. Safe to run when nothing is up.",
         "",
         "Flags:",
         SHARED_FLAGS,
