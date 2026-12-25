@@ -1,6 +1,10 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
+import { setTimeout as pause } from "node:timers/promises";
+
+import { deadlineSignal, untilAborted } from "../core/deadline";
 import { CdpClient, type CdpDependencies, type CdpTargetInfo } from "../runner/android/cdp";
 import { DEFAULT_CDP_PORT } from "./launch";
 import { stagePartial } from "./media";
@@ -17,6 +21,7 @@ export const LINUX_SECRET_WARNING_CSS =
   '.mod-warning[aria-label="Secrets are not encrypted"]{display:none!important}';
 
 export interface ConnectOptions {
+  signal?: AbortSignal;
   port?: number;
   /** Wait up to this long for the app to be connectable and `layoutReady`. */
   timeoutMs?: number;
@@ -36,16 +41,13 @@ function isObsidianPage(target: CdpTargetInfo): boolean {
   );
 }
 
-/** Each candidate target gets at most this long per step before the next is tried. */
-const CANDIDATE_BUDGET_MS = 5000;
-
-async function sleep(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 /** Evaluate in the page and return the value; throws on in-page exceptions. */
-export async function evaluate<T = unknown>(client: CdpClient, expression: string): Promise<T> {
-  const result = await client.evaluate(expression);
+export async function evaluate<T = unknown>(
+  client: CdpClient,
+  expression: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const result = await client.evaluate(expression, { signal });
   if (result.exception) throw new Error(result.exception);
   return result.value as T;
 }
@@ -58,7 +60,11 @@ export async function evaluate<T = unknown>(client: CdpClient, expression: strin
  */
 export async function connectCapture(options: ConnectOptions = {}): Promise<CdpClient> {
   const port = options.port ?? DEFAULT_CDP_PORT;
-  const deadline = Date.now() + (options.timeoutMs ?? 30_000);
+  const caller =
+    options.signal && options.deps?.signal
+      ? AbortSignal.any([options.signal, options.deps.signal])
+      : (options.signal ?? options.deps?.signal);
+  const signal = deadlineSignal(options.timeoutMs, caller);
   const wanted = options.window;
   const matches = (t: CdpTargetInfo) =>
     wanted === undefined
@@ -78,87 +84,53 @@ export async function connectCapture(options: ConnectOptions = {}): Promise<CdpC
     (async (url: string, signal?: AbortSignal) =>
       (await fetch(url, { signal })).json() as Promise<unknown>);
   let lastError = "not attempted";
-  // Every step (HTTP, WebSocket handshake, evaluate) is bounded by the deadline;
-  // a client that connects after its attempt timed out is closed, not leaked.
-  const bounded = <T>(
-    step: Promise<T>,
-    onLate?: (value: T) => void,
-    abort?: AbortController,
-    /** Per-step cap so one unresponsive target cannot use up the whole deadline. */
-    capMs = Number.POSITIVE_INFINITY,
-  ): Promise<T> => {
-    const remaining = Math.max(0, deadline - Date.now());
-    const budget = Math.min(remaining, capMs);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        abort?.abort();
-        void step.then((value) => onLate?.(value)).catch(() => {});
-        reject(
-          new Error(
-            budget < remaining
-              ? `target did not answer within ${budget} ms`
-              : `timed out after ${options.timeoutMs ?? 30_000} ms`,
-          ),
-        );
-      }, budget);
-    });
-    return Promise.race([step, timeout]).finally(() => clearTimeout(timer));
-  };
-  while (true) {
+  // Keep discovery running even if a stale target never completes its handshake.
+  const pending = new Set<string>();
+  const stop = new AbortController();
+  const scope = AbortSignal.any([signal, stop.signal]);
+  let winner: CdpClient | undefined;
+  const probe = async (target: CdpTargetInfo) => {
+    const url = target.webSocketDebuggerUrl!;
+    if (pending.has(url)) return;
+    pending.add(url);
     let client: CdpClient | undefined;
     try {
-      // Abort the HTTP request too when the deadline wins, so no socket lingers.
-      const listing = new AbortController();
-      const targets = (await bounded(
-        fetchJson(`http://localhost:${port}/json`, listing.signal),
-        undefined,
-        listing,
+      client = await CdpClient.connect(port, {
+        ...options.deps,
+        fetchJson: async () => [target],
+        selectTarget: (list) => list[0],
+        signal: scope,
+      });
+      if ((await evaluate<boolean>(client, readyExpression, scope)) && !scope.aborted) {
+        winner = client;
+        stop.abort();
+      } else lastError = "window still loading";
+    } catch (error) {
+      if (!scope.aborted) lastError = String(error);
+    } finally {
+      if (client !== winner) await client?.close();
+      pending.delete(url);
+    }
+  };
+  while (!scope.aborted) {
+    try {
+      const targets = (await untilAborted(
+        fetchJson(`http://localhost:${port}/json`, scope),
+        scope,
       )) as CdpTargetInfo[];
       const candidates = targets.filter(matches);
-      if (candidates.length === 0) lastError = `no matching page target on CDP port ${port}`;
-      // A broken/stale candidate (e.g. a closing popout) must not hide a
-      // healthy main window later in the list: handle failures per candidate.
-      for (const candidate of candidates) {
-        try {
-          const handshake = new AbortController();
-          client = await bounded(
-            CdpClient.connect(port, {
-              ...options.deps,
-              fetchJson: () => Promise.resolve([candidate]),
-              selectTarget: (list) => list[0],
-              signal: handshake.signal,
-            }),
-            (late) => late.close(),
-            handshake,
-            CANDIDATE_BUDGET_MS,
-          );
-          if (
-            await bounded(
-              evaluate<boolean>(client, readyExpression),
-              undefined,
-              undefined,
-              CANDIDATE_BUDGET_MS,
-            )
-          ) {
-            return client;
-          }
-          lastError = wanted === undefined ? "main workspace not ready" : "window still loading";
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-        client?.close();
-        client = undefined;
-      }
+      if (!candidates.length) lastError = "no matching page target";
+      for (const target of candidates) void probe(target);
     } catch (error) {
-      lastError = error instanceof Error ? error.message : String(error);
+      if (!scope.aborted) lastError = String(error);
     }
-    client?.close();
-    if (Date.now() >= deadline) {
-      throw new Error(`Obsidian on CDP port ${port} did not become ready: ${lastError}`);
-    }
-    await sleep(Math.min(500, Math.max(0, deadline - Date.now())));
+    await pause(500, undefined, { signal: scope }).catch(() => {});
   }
+  if (winner) return winner;
+  caller?.throwIfAborted();
+  throw new Error(
+    `Obsidian on CDP port ${port} did not become ready: timed out after ${options.timeoutMs} ms (${lastError})`,
+  );
 }
 
 /** Idempotently install (or replace) a named `<style>` element. */
@@ -172,6 +144,8 @@ export async function injectCss(client: CdpClient, id: string, css: string): Pro
 }
 
 export interface PrepareOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
   /** CSS viewport size; the window content area is resized to match exactly. */
   width?: number;
   height?: number;
@@ -205,28 +179,24 @@ export async function prepareCapture(
   client: CdpClient,
   options: PrepareOptions = {},
 ): Promise<PreparedState> {
-  if (options.width !== undefined || options.height !== undefined) {
-    const width = options.width ?? (await evaluate<number>(client, "innerWidth"));
-    const height = options.height ?? (await evaluate<number>(client, "innerHeight"));
-    await evaluate(
-      client,
-      `(async () => { const w = require("electron").remote.getCurrentWindow();
+  const signal = deadlineSignal(options.timeoutMs, options.signal);
+  signal.throwIfAborted();
+  const run = <T>(expression: string) => {
+    signal.throwIfAborted();
+    return evaluate<T>(client, expression, signal);
+  };
+  const resize = options.width !== undefined || options.height !== undefined;
+  const width = options.width ?? (resize ? await run<number>("innerWidth") : undefined);
+  const height = options.height ?? (resize ? await run<number>("innerHeight") : undefined);
+  if (resize) {
+    await run(`(() => { const w = require("electron").remote.getCurrentWindow();
         if (w.isFullScreen()) w.setFullScreen(false);
         if (w.isMaximized()) w.unmaximize();
-        w.setContentSize(${width}, ${height});
-        for (let i = 0; i < 40 && (innerWidth !== ${width} || innerHeight !== ${height}); i++)
-          await new Promise((r) => setTimeout(r, 50));
-        return true; })()`,
-    );
+        w.setContentSize(${width}, ${height}); })()`);
   }
-
   if (options.theme) {
-    await evaluate(
-      client,
-      `(async () => { (window.app ?? window.opener?.app).changeTheme(${JSON.stringify(options.theme === "dark" ? "obsidian" : "moonstone")});
-        for (let i = 0; i < 40 && !document.body.classList.contains(${JSON.stringify(`theme-${options.theme}`)}); i++)
-          await new Promise((r) => setTimeout(r, 50));
-        return true; })()`,
+    await run(
+      `(window.app ?? window.opener?.app).changeTheme(${JSON.stringify(options.theme === "dark" ? "obsidian" : "moonstone")})`,
     );
   }
 
@@ -245,14 +215,26 @@ export async function prepareCapture(
     options.hideSecretWarning !== undefined ||
     options.css !== undefined
   ) {
-    await injectCss(client, STYLE_ID, css.join("\n"));
+    await untilAborted(injectCss(client, STYLE_ID, css.join("\n")), signal);
   }
 
-  const state = await evaluate<PreparedState & { fontProbe?: [boolean, string] }>(
-    client,
-    `(async () => { await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  type Snapshot = Omit<PreparedState, "theme"> & {
+    theme: PreparedState["theme"] | "unset" | "conflicting";
+    fontProbe?: [boolean, string];
+  };
+  let state: Snapshot;
+  let mismatch: string[] = [];
+  let afterPaint = false;
+  while (true) {
+    try {
+      signal.throwIfAborted();
+      state = await run<Snapshot>(
+        `(async () => {
+      ${afterPaint ? "await new Promise(requestAnimationFrame);" : ""}
+      const dark = document.body.classList.contains("theme-dark");
+      const light = document.body.classList.contains("theme-light");
       const out = { width: innerWidth, height: innerHeight, devicePixelRatio,
-        theme: document.body.classList.contains("theme-dark") ? "dark" : "light" };
+        theme: dark && light ? "conflicting" : dark ? "dark" : light ? "light" : "unset" };
       ${
         options.font
           ? `const c = document.createElement("canvas").getContext("2d");
@@ -266,7 +248,31 @@ export async function prepareCapture(
           : ""
       }
       return out; })()`,
-  );
+      );
+    } catch (error) {
+      if (!signal.aborted || options.signal?.aborted) throw error;
+      throw new Error(
+        "Capture settings timed out: " + (mismatch.join("; ") || "renderer did not answer"),
+        { cause: error },
+      );
+    }
+    mismatch = [];
+    if (width !== undefined && state.width !== width)
+      mismatch.push(`viewport width ${state.width}, expected ${width}`);
+    if (height !== undefined && state.height !== height)
+      mismatch.push(
+        `viewport height ${state.height}, expected ${height} (a larger Xvfb --screen may be needed)`,
+      );
+    if (options.theme && state.theme !== options.theme)
+      mismatch.push(`theme ${state.theme}, expected ${options.theme}`);
+    if (!mismatch.length && afterPaint) break;
+    afterPaint = true;
+    // Yield to cancellation even when the renderer replies synchronously.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  if (state.theme === "unset" || state.theme === "conflicting") {
+    throw new Error(`Capture settings not applied: theme ${state.theme}, expected light or dark`);
+  }
   const result: PreparedState = {
     width: state.width,
     height: state.height,
@@ -281,22 +287,11 @@ export async function prepareCapture(
       problems.push(`font "${options.font}" is not installed (e.g. apt-get install fonts-inter)`);
     }
   }
-  if (options.width !== undefined && state.width !== options.width) {
-    problems.push(`viewport width ${state.width}, expected ${options.width}`);
-  }
-  if (options.height !== undefined && state.height !== options.height) {
-    problems.push(
-      `viewport height ${state.height}, expected ${options.height} (a larger Xvfb --screen may be needed)`,
-    );
-  }
   if (options.scale !== undefined && state.devicePixelRatio !== options.scale) {
     problems.push(
       `devicePixelRatio ${state.devicePixelRatio}, expected ${options.scale}; relaunch with ` +
         `--force-device-scale-factor=${options.scale} (capture launch --scale ${options.scale})`,
     );
-  }
-  if (options.theme && state.theme !== options.theme) {
-    problems.push(`theme ${state.theme}, expected ${options.theme}`);
   }
   if (problems.length > 0) {
     throw new Error(`Capture settings not applied: ${problems.join("; ")}`);
@@ -497,13 +492,14 @@ export async function captureScreenshot(
 }
 
 export interface TypeOptions {
+  signal?: AbortSignal;
   /** Milliseconds between characters (default 70). */
   delayMs?: number;
   /** Focus this element first; otherwise types into the currently focused element. */
   selector?: string;
   /**
    * How long to wait for the selector to appear / an editable element to take
-   * focus (UI often focuses its input a beat after opening). Default 5000.
+   * focus (UI often focuses its input a beat after opening). Omit to wait until cancelled.
    */
   waitMs?: number;
 }
@@ -521,12 +517,23 @@ export async function typeText(
 ): Promise<void> {
   const delay = Math.max(0, options.delayMs ?? 70);
   const selector = options.selector === undefined ? "null" : JSON.stringify(options.selector);
+  // Cancelling a CDP request alone leaves its JavaScript running. Notify the
+  // page as well so late focus cannot insert text after the caller cancelled.
+  const key = JSON.stringify("__obsidianE2EType" + randomUUID());
+  const cancel = () => {
+    void client.evaluate(`window[${key}]?.abort()`).catch(() => {});
+  };
+  options.signal?.throwIfAborted();
+  options.signal?.addEventListener("abort", cancel, { once: true });
   const outcome = await evaluate<string>(
     client,
     `(async () => {
+      const controller=window[${key}]=new AbortController();
+      const {signal}=controller;
+      try {
       const selector = ${selector};
       const editable = (e) => !!e && (e.isContentEditable || e.matches?.("input, textarea"));
-      const deadline = Date.now() + ${Math.max(0, options.waitMs ?? 5000)};
+      const deadline = Date.now() + ${Math.max(0, options.waitMs ?? Infinity)};
       let el = null;
       let found = false;
       while (true) {
@@ -543,16 +550,33 @@ export async function typeText(
         } else if (editable(document.activeElement)) {
           el = document.activeElement;
         }
-        if (el || Date.now() > deadline) break;
-        await new Promise((r) => setTimeout(r, 50));
+        if (el || Date.now() >= deadline) break;
+        await new Promise(resolve=>{
+          const observer=new MutationObserver(done);
+          let timer;
+          function done(){
+            observer.disconnect();
+            clearTimeout(timer);
+            document.removeEventListener("focusin",done,true);
+            signal.removeEventListener("abort",done);
+            resolve();
+          }
+          observer.observe(document,{subtree:true,childList:true,attributes:true});
+          document.addEventListener("focusin",done,true);
+          signal.addEventListener("abort",done);
+          if(Number.isFinite(deadline))timer=setTimeout(done,Math.max(0,deadline-Date.now()));
+        });
+        signal.throwIfAborted();
       }
       if (!el) return selector ? (found ? "noteditable" : "missing") : "nofocus";
       for (const ch of Array.from(${JSON.stringify(text)})) {
-        if (!document.execCommand("insertText", false, ch)) return "rejected";
+        signal.throwIfAborted(); if (!document.execCommand("insertText", false, ch)) return "rejected";
         await new Promise((r) => setTimeout(r, ${delay}));
       }
-      return "ok"; })()`,
-  );
+      return "ok";
+      } finally {delete window[${key}];} })()`,
+    options.signal,
+  ).finally(() => options.signal?.removeEventListener("abort", cancel));
   if (outcome === "missing") {
     throw new Error(`No element matches ${JSON.stringify(options.selector)}`);
   }

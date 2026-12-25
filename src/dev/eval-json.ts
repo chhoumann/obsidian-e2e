@@ -115,13 +115,6 @@ export function buildEvalJsonCode(code: string, frame: EvalJsonFrame): string {
 const ASYNC_EVAL_REGISTRY = "__obsidianE2EAsyncEvals";
 
 const ASYNC_EVAL_POLL_INTERVAL_MS = 100;
-/** Budget for each internal CLI command; polls make long waits out of short reads. */
-const ASYNC_EVAL_COMMAND_TIMEOUT_MS = 10_000;
-/** Best-effort cleanup only; never worth stalling a passed test for. */
-const ASYNC_EVAL_CLEANUP_TIMEOUT_MS = 2_000;
-/** Mirrors the transport's default command timeout, which bounded the old single-command form. */
-const DEFAULT_ASYNC_EVAL_TIMEOUT_MS = 30_000;
-
 interface AsyncEvalDoneEntry {
   envelope: EvalJsonEnvelope;
   state: "done";
@@ -181,17 +174,17 @@ export async function runEvalJsonAsync<T>(
   code: string,
   execOptions: ExecOptions = {},
 ): Promise<T> {
-  const timeoutMs = execOptions.timeoutMs ?? DEFAULT_ASYNC_EVAL_TIMEOUT_MS;
+  const timeoutMs = execOptions.timeoutMs ?? Infinity;
   const deadline = Date.now() + timeoutMs;
   const nonce = randomUUID();
 
   // Spread the resolved options so cwd/env flow into every internal command;
   // allowNonZeroExit is forced off so CLI failures classify as failures, and
   // timeoutMs becomes the per-command budget clamped to the overall deadline.
-  const commandOptions = (budgetMs: number): ExecOptions => ({
+  const commandOptions = (): ExecOptions => ({
     ...execOptions,
     allowNonZeroExit: false,
-    timeoutMs: Math.max(1, Math.min(budgetMs, deadline - Date.now())),
+    timeoutMs: Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : undefined,
   });
   // Poll and cleanup reads are already this protocol's own recovery mechanism
   // (idempotent, retried); stacking exec()'s recoverable dispatch under them
@@ -199,12 +192,12 @@ export async function runEvalJsonAsync<T>(
   // the recoverable default: exec() resends it only when the registry proves
   // it never ran, so the exactly-once guarantee is preserved - and a lost
   // kickoff reply now recovers instead of counting as ambiguous.
-  const directCommandOptions = (budgetMs: number): ExecOptions => ({
-    ...commandOptions(budgetMs),
+  const directCommandOptions = (): ExecOptions => ({
+    ...commandOptions(),
     recoverable: false,
   });
   const pause = async (intervalMs = ASYNC_EVAL_POLL_INTERVAL_MS) => {
-    await sleep(Math.max(0, Math.min(intervalMs, deadline - Date.now())));
+    await sleep(Math.max(0, Math.min(intervalMs, deadline - Date.now())), execOptions.signal);
   };
   const fail = (reason: DevEvalAsyncFailureReason, message: string, causeError?: unknown) =>
     new DevEvalAsyncError(`${message} (nonce ${nonce})`, reason, nonce, causeError);
@@ -217,13 +210,11 @@ export async function runEvalJsonAsync<T>(
   let pendingPolls = 0;
   let lastError: unknown;
 
+  execOptions.signal?.throwIfAborted();
   const kickoffFrame = createEvalJsonFrame();
   try {
     parseEvalJsonEnvelope<string>(
-      await dev.evalRaw(
-        buildEvalJsonAsyncKickoffCode(code, kickoffFrame, nonce),
-        commandOptions(ASYNC_EVAL_COMMAND_TIMEOUT_MS),
-      ),
+      await dev.evalRaw(buildEvalJsonAsyncKickoffCode(code, kickoffFrame, nonce), commandOptions()),
       kickoffFrame,
     );
     confirmed = true;
@@ -234,12 +225,13 @@ export async function runEvalJsonAsync<T>(
   // Poll phase: idempotent reads until the envelope appears or the deadline
   // names the precise terminal state.
   while (Date.now() < deadline) {
+    execOptions.signal?.throwIfAborted();
     let entry: AsyncEvalEntry | null;
     try {
       entry = await runEvalJson<AsyncEvalEntry | null>(
         dev,
         buildEvalJsonAsyncPollCode(nonce),
-        directCommandOptions(ASYNC_EVAL_COMMAND_TIMEOUT_MS),
+        directCommandOptions(),
       );
     } catch (error) {
       // The read ran in-app and threw, so repeating it cannot succeed.
@@ -265,7 +257,7 @@ export async function runEvalJsonAsync<T>(
           await runEvalJson<boolean>(
             dev,
             buildEvalJsonAsyncCleanupCode(nonce),
-            directCommandOptions(ASYNC_EVAL_CLEANUP_TIMEOUT_MS),
+            directCommandOptions(),
           );
         } catch {
           // Best-effort: a leaked entry is one small object in the renderer.

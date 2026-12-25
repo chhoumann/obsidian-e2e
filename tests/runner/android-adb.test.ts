@@ -172,7 +172,7 @@ describe("startApp", () => {
       "cat /proc/net/unix": "nothing here",
     });
     await expect(
-      startApp({ adbBin: "adb", serial: "emulator-5554" }, { execFile, ...instantTiming() }),
+      startApp({ adbBin: "adb", serial: "emulator-5554" }, { execFile, ...instantTiming() }, 1000),
     ).rejects.toThrow(/devtools socket/);
   });
 });

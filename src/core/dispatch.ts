@@ -1,5 +1,7 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 
+import { untilAborted } from "./deadline";
 import { buildArgTokens, buildCommandArgv } from "./args";
 import {
   ObsidianCommandDispatchError,
@@ -9,7 +11,6 @@ import {
 } from "./errors";
 import { runEvalJson } from "../dev/eval-json";
 import type { CommandTransport, ExecOptions, ExecResult, ObsidianArg } from "./types";
-import { sleep } from "./wait";
 
 /**
  * Recoverable command dispatch for `exec()` (#25).
@@ -35,7 +36,7 @@ import { sleep } from "./wait";
  *   stores the final reply on settle, and dedups: a second arrival of the same
  *   nonce joins the original run instead of re-dispatching. Payloads pinned to
  *   another generation are refused (`state:'stale'`) without dispatching.
- * - The client sends one dispatch attempt on a short process budget; if the
+ * - The client sends one dispatch attempt; if the
  *   reply is lost it polls the registry with idempotent reads, and resends the
  *   same nonce only when the registry proves the command never dispatched in
  *   the pinned generation.
@@ -47,37 +48,9 @@ import { sleep } from "./wait";
 export const DISPATCH_COMMAND = "__obsidian-e2e:dispatch";
 
 const DISPATCH_REGISTRY = "__obsidianE2EDispatch";
-/**
- * Grace added to a dispatch's remaining deadline to form its registry entry's
- * TTL. Eviction is TTL-based, not slot-based, so the at-most-once argument
- * holds at any traffic volume: an entry provably outlives every moment its
- * caller could still resend (resends stop at the deadline; the entry survives
- * to deadline + margin), and memory stays bounded by traffic rate x TTL
- * because expired entries are reclaimed as new dispatches arrive.
- */
-const DISPATCH_ENTRY_TTL_MARGIN_MS = 60_000;
-/** Oldest entries scanned for expiry per insert; keeps eviction amortized O(1). */
-const DISPATCH_EVICTION_SCAN_LIMIT = 50;
-const DISPATCH_GRACE_MS = 1_500;
-const DISPATCH_MAX_GRACE_MS = 5_000;
-const DISPATCH_ATTEMPT_SLACK_MS = 1_000;
-const DISPATCH_ATTEMPT_TIMEOUT_MS = DISPATCH_GRACE_MS + DISPATCH_ATTEMPT_SLACK_MS;
-/** Budget for internal install/poll commands; mirrors the evalJsonAsync value. */
-const DISPATCH_INTERNAL_TIMEOUT_MS = 10_000;
 const DISPATCH_POLL_INTERVAL_MS = 100;
 const DISPATCH_POLL_MAX_INTERVAL_MS = 1_000;
 const DISPATCH_UNSUPPORTED_REPROBE_MS = 60_000;
-/** Mirrors the transport's default command timeout, which bounded the direct form. */
-const DEFAULT_DISPATCH_TIMEOUT_MS = 30_000;
-/**
- * Hard bound on how many times one exec() call may send its dispatch. Resends
- * are only ever authorized by proof the nonce never ran, so a pathological
- * environment (e.g. an app stuck in a reload loop answering "not found"
- * forever) fails with a precise `undelivered` instead of hammering the CLI
- * socket until the deadline.
- */
-const MAX_DISPATCH_SENDS = 8;
-
 const PAYLOAD_PREFIX = "payload=";
 
 /**
@@ -132,6 +105,7 @@ export interface DispatchState {
   installId: string | null;
   installPromise: Promise<string | null> | null;
   unsupportedAt: number | null;
+  release?: string[];
 }
 
 export function createDispatchState(): DispatchState {
@@ -195,9 +169,9 @@ export function buildDispatchShimCode(installId: string): string {
     `const installId=${JSON.stringify(installId)};`,
     "const ops=new Map();",
     // TTL-based eviction: an entry is reclaimable only after the deadline its
-    // own payload declared (plus margin) has passed, i.e. only once no caller
+    // own payload declared has passed, i.e. only once no caller
     // can still resend its nonce. Pending entries are never evicted.
-    `const evictExpired=()=>{const now=Date.now();let scanned=0;for(const [nonce,entry] of ops){if(++scanned>${DISPATCH_EVICTION_SCAN_LIMIT}){return;}if(entry.state==='done'&&entry.expiresAt<now){ops.delete(nonce);}}};`,
+    `const evictExpired=()=>{const now=Date.now();for(const [nonce,entry] of ops){if(entry.state==='done'&&entry.expiresAt<now){ops.delete(nonce);}}};`,
     "window.handleCli=(argv)=>{",
     `if(!Array.isArray(argv)||argv.length!==2||argv[0]!==${JSON.stringify(DISPATCH_COMMAND)}||typeof argv[1]!=='string'||!argv[1].startsWith(${JSON.stringify(PAYLOAD_PREFIX)})){return handleCli(argv);}`,
     "let payload;",
@@ -207,13 +181,13 @@ export function buildDispatchShimCode(installId: string): string {
     // a delayed duplicate can never execute against a registry that lost its
     // dedup memory.
     "if(payload.installId!==installId){return Promise.resolve(JSON.stringify({installId,state:'stale'}));}",
+    "if(payload.expiresAt!=null && Date.now()>=payload.expiresAt){return Promise.resolve(JSON.stringify({installId,state:'stale'}));}",
+    "for(const id of payload.release??[]){if(ops.get(id)?.state==='done')ops.delete(id);}",
     "const nonce=String(payload.nonce);",
     "let entry=ops.get(nonce);",
     "if(!entry){",
-    "const ttlMs=typeof payload.ttlMs==='number'?payload.ttlMs:120000;",
-    `const graceMs=Math.max(0,Math.min(${DISPATCH_MAX_GRACE_MS},typeof payload.graceMs==='number'?payload.graceMs:${DISPATCH_GRACE_MS}));`,
     "const now=Date.now();",
-    "entry={state:'pending',reply:null,settled:null,expiresAt:now+ttlMs,graceEndsAtMs:now+graceMs};",
+    "entry={state:'pending',reply:null,settled:null,expiresAt:payload.expiresAt??(now+(payload.ttlMs??Infinity)),graceEndsAtMs:now+(payload.graceMs??0)};",
     // Reply formatting mirrors Obsidian's main process exactly (a falsy
     // resolution writes nothing - `d && b(d)`; string throw -> "Error: " + s;
     // other throw -> String(err)), so the recovered output is byte-identical
@@ -223,7 +197,6 @@ export function buildDispatchShimCode(installId: string): string {
     "evictExpired();",
     "}",
     "if(entry.state==='done'){return Promise.resolve(JSON.stringify({installId,state:'done',reply:entry.reply}));}",
-    "if(Date.now()>=entry.graceEndsAtMs){return Promise.resolve(JSON.stringify({installId,state:'pending'}));}",
     "return new Promise((resolve)=>{const answer=()=>resolve(JSON.stringify(entry.state==='done'?{installId,state:'done',reply:entry.reply}:{installId,state:'pending'}));const timer=setTimeout(answer,Math.max(0,entry.graceEndsAtMs-Date.now()));entry.settled.then(()=>{clearTimeout(timer);answer();});});",
     "};",
     `globalThis.${DISPATCH_REGISTRY}={installId,ops};`,
@@ -249,15 +222,15 @@ function buildDispatchArgvPayload(
   installId: string,
   nonce: string,
   commandArgv: readonly string[],
-  ttlMs: number,
-  graceMs: number,
+  expiresAt: number,
+  release: string[],
 ): string {
   return JSON.stringify({
     argv: [...commandArgv],
     installId,
     nonce,
-    ttlMs,
-    graceMs,
+    expiresAt,
+    release,
   });
 }
 
@@ -318,6 +291,7 @@ async function raceAgainstDeadline<T>(
   promise: Promise<T>,
   deadlineMs: number,
 ): Promise<T | typeof INSTALL_DEADLINE> {
+  if (!Number.isFinite(deadlineMs)) return promise;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -362,17 +336,21 @@ export async function runRecoverableArgv(
   commandArgv: readonly string[],
   execOptions: ExecOptions,
 ): Promise<ExecResult> {
-  const timeoutMs = execOptions.timeoutMs ?? DEFAULT_DISPATCH_TIMEOUT_MS;
+  const timeoutMs = execOptions.timeoutMs ?? Infinity;
   const deadline = Date.now() + timeoutMs;
   const command = commandArgv[0] ?? "";
   const directArgv = [`vault=${ctx.vault}`, ...commandArgv];
   const remaining = () => deadline - Date.now();
-  const budget = (ms: number) => Math.max(1, Math.min(ms, remaining()));
-
-  const internalOptions = (budgetMs: number): ExecOptions => ({
+  const budget = () => (Number.isFinite(deadline) ? Math.max(0, remaining()) : undefined);
+  const { signal } = execOptions;
+  signal?.throwIfAborted();
+  const pause = async (ms: number) => {
+    await delay(Math.max(0, Math.min(ms, remaining())), undefined, { signal });
+  };
+  const internalOptions = (): ExecOptions => ({
     ...execOptions,
     allowNonZeroExit: false,
-    timeoutMs: budget(budgetMs),
+    timeoutMs: budget(),
   });
 
   // Direct evals used by install and polls. They bypass exec() on purpose:
@@ -416,7 +394,7 @@ export async function runRecoverableArgv(
         state.installPromise = runEvalJson<{ installId: string | null } | null>(
           directDev,
           buildDispatchShimCode(candidate),
-          internalOptions(DISPATCH_INTERNAL_TIMEOUT_MS),
+          internalOptions(),
         ).then((value) =>
           // Anything but the shim's own {installId: string} answer means the
           // app cannot host the protocol; degrade to the direct path.
@@ -431,7 +409,8 @@ export async function runRecoverableArgv(
       // for this one - nothing was dispatched for its nonce.
       let raced: string | typeof INSTALL_DEADLINE | null;
       try {
-        raced = await raceAgainstDeadline(state.installPromise, remaining());
+        const install = raceAgainstDeadline(state.installPromise, remaining());
+        raced = await (signal ? untilAborted(install, signal) : install);
       } catch (error) {
         state.installPromise = null;
         // Only a lost install reply is worth retrying. Hard failures (connect
@@ -442,14 +421,14 @@ export async function runRecoverableArgv(
           throw error;
         }
         lastError = error;
-        if (remaining() <= DISPATCH_POLL_INTERVAL_MS) {
+        if (remaining() <= 0) {
           throw fail(
             "undelivered",
             `The dispatch shim could not be installed within ${timeoutMs}ms; the command was never dispatched and did not run`,
             lastError,
           );
         }
-        await sleep(Math.min(DISPATCH_POLL_INTERVAL_MS, remaining()));
+        await pause(DISPATCH_POLL_INTERVAL_MS);
         continue;
       }
 
@@ -489,16 +468,9 @@ export async function runRecoverableArgv(
       ...execOptions,
       argv: directArgv,
       bin: ctx.bin,
-      timeoutMs: budget(timeoutMs),
+      timeoutMs: budget(),
     });
   }
-
-  // The entry TTL outlives every moment this call could still resend (resends
-  // stop at the deadline; the entry survives to deadline + margin), which is
-  // what makes "missing in the pinned generation" proof of non-execution.
-  const entryTtl = () => remaining() + DISPATCH_ENTRY_TTL_MARGIN_MS;
-  const entryGrace = () =>
-    Math.max(0, Math.min(DISPATCH_GRACE_MS, remaining() - DISPATCH_POLL_INTERVAL_MS));
 
   let installId = initialInstallId;
   let confirmedRunning = false;
@@ -517,79 +489,119 @@ export async function runRecoverableArgv(
     );
   };
 
-  let sends = 0;
+  // Unbounded calls have no expiry. Release acknowledged entries on the
+  // next send only when no delayed duplicate can still arrive.
+  const complete = (reply: string) => {
+    if (!Number.isFinite(deadline) && !unknownFateAttempts) (ctx.state.release ??= []).push(nonce);
+    return synthesizeExecResult(ctx.bin, directArgv, reply);
+  };
+  // The CLI can keep its socket open after losing a reply. Observe the
+  // registry concurrently and retire the redundant client once either
+  // channel answers. Only the registry can authorize another send.
+  const sendOrObserve = async (payload: string) => {
+    const stop = new AbortController();
+    const scope = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
+    const observe = async () => {
+      await delay(Math.min(DISPATCH_POLL_INTERVAL_MS, remaining()), undefined, { signal: scope });
+      scope.throwIfAborted();
+      return {
+        poll: await runEvalJson<DispatchPollResult | null>(
+          directDev,
+          buildDispatchPollCode(nonce),
+          { ...internalOptions(), signal: scope },
+        ),
+      };
+    };
+    try {
+      const send = ctx
+        .transport({
+          ...execOptions,
+          signal: scope,
+          allowNonZeroExit: false,
+          argv: buildCommandArgv(ctx.vault, DISPATCH_COMMAND, { payload }),
+          bin: ctx.bin,
+          timeoutMs: budget(),
+        })
+        .then((attempt) => ({ attempt }));
+      return await Promise.race([
+        send,
+        observe().catch((error) => {
+          if (scope.aborted) throw error;
+          return send;
+        }),
+      ]);
+    } finally {
+      stop.abort();
+    }
+  };
   let completedPolls = 0;
 
   while (remaining() > 0) {
+    let observed: DispatchPollResult | null | undefined;
     if (shouldSend) {
       shouldSend = false;
-      if (sends >= MAX_DISPATCH_SENDS) {
-        // Every resend was authorized by proof the nonce never ran, so at the
-        // cap the command still provably has not executed.
-        throw fail(
-          "undelivered",
-          `The dispatch was sent ${sends} times and each send provably never ran (the environment keeps rejecting or losing it before dispatch); the command did not execute`,
-          lastError,
-        );
-      }
-      sends += 1;
+      signal?.throwIfAborted();
       const payload = buildDispatchArgvPayload(
         installId,
         nonce,
         commandArgv,
-        entryTtl(),
-        entryGrace(),
+        deadline,
+        ctx.state.release?.splice(0) ?? [],
       );
       try {
-        const attempt = await ctx.transport({
-          ...execOptions,
-          allowNonZeroExit: false,
-          argv: buildCommandArgv(ctx.vault, DISPATCH_COMMAND, { payload }),
-          bin: ctx.bin,
-          timeoutMs: budget(DISPATCH_ATTEMPT_TIMEOUT_MS),
-        });
-        const envelope = parseDispatchEnvelope(attempt.stdout);
+        const result = await sendOrObserve(payload);
+        if ("poll" in result) {
+          observed = result.poll;
+          unknownFateAttempts++;
+        } else {
+          const { attempt } = result;
+          const envelope = parseDispatchEnvelope(attempt.stdout);
 
-        if (envelope?.state === "pending") {
-          confirmedRunning = true;
-        } else if (envelope === null && !isDispatchVerbNotFound(attempt.stdout)) {
-          // A served reply that is neither a shim envelope nor Obsidian's
-          // not-found answer for the dispatch verb. The known producer is a
-          // renderer teardown mid-request (Obsidian's main process converts
-          // the executeJavaScript rejection into a delivered string like
-          // "Error: Render frame was disposed..."), in which case the
-          // dispatch may have executed before the context died - resending
-          // would risk a double run. Treat the fate as unknown and let the
-          // polls classify the context.
-          unknownFateAttempts += 1;
-          lastError = new Error(`Unrecognized dispatch reply: ${attempt.stdout.slice(0, 500)}`);
-        } else if (envelope === null || envelope.state === "stale") {
-          // Obsidian's parser answered "command not found" (the shim is gone
-          // and the inner command was never parsed) or the live shim refused
-          // a payload pinned to a previous generation. Either way THIS
-          // attempt provably did not run. Re-pinning and resending is safe
-          // only while no earlier attempt has unknown fate.
-          if (unknownFateAttempts > 0) {
-            throw contextReset(installId);
+          if (envelope?.state === "pending") {
+            confirmedRunning = true;
+          } else if (envelope === null && !isDispatchVerbNotFound(attempt.stdout)) {
+            // A served reply that is neither a shim envelope nor Obsidian's
+            // not-found answer for the dispatch verb. The known producer is a
+            // renderer teardown mid-request (Obsidian's main process converts
+            // the executeJavaScript rejection into a delivered string like
+            // "Error: Render frame was disposed..."), in which case the
+            // dispatch may have executed before the context died - resending
+            // would risk a double run. Treat the fate as unknown and let the
+            // polls classify the context.
+            unknownFateAttempts += 1;
+            lastError = new Error(`Unrecognized dispatch reply: ${attempt.stdout}`);
+          } else if (envelope === null || envelope.state === "stale") {
+            // Obsidian's parser answered "command not found" (the shim is gone
+            // and the inner command was never parsed) or the live shim refused
+            // a payload pinned to a previous generation. Either way THIS
+            // attempt provably did not run. Re-pinning and resending is safe
+            // only while no earlier attempt has unknown fate.
+            if (unknownFateAttempts > 0) {
+              throw contextReset(installId);
+            }
+            invalidateShim(installId);
+            if (remaining() <= 0) {
+              shouldSend = true;
+              break;
+            }
+            const reinstalledId = await ensureShim();
+            if (reinstalledId === null) {
+              throw fail(
+                "undelivered",
+                "The dispatch shim disappeared and could not be reinstalled; the command was never dispatched and did not run",
+                lastError,
+              );
+            }
+            installId = reinstalledId;
+            completedPolls = 0;
+            shouldSend = true;
+            await pause(DISPATCH_POLL_INTERVAL_MS);
+            continue;
           }
-          invalidateShim(installId);
-          const reinstalledId = await ensureShim();
-          if (reinstalledId === null) {
-            throw fail(
-              "undelivered",
-              "The dispatch shim disappeared and could not be reinstalled; the command was never dispatched and did not run",
-              lastError,
-            );
-          }
-          installId = reinstalledId;
-          completedPolls = 0;
-          shouldSend = true;
-          await sleep(Math.max(0, Math.min(DISPATCH_POLL_INTERVAL_MS, remaining())));
-          continue;
-        }
 
-        if (envelope !== null && envelope.state === "done") {
-          return synthesizeExecResult(ctx.bin, directArgv, envelope.reply);
+          if (envelope !== null && envelope.state === "done") {
+            return complete(envelope.reply);
+          }
         }
       } catch (error) {
         if (error instanceof ObsidianCommandDispatchError) {
@@ -615,19 +627,23 @@ export async function runRecoverableArgv(
       }
     }
 
+    if (remaining() <= 0 && observed === undefined) break;
     try {
-      const poll = await runEvalJson<DispatchPollResult | null>(
-        directDev,
-        buildDispatchPollCode(nonce),
-        internalOptions(DISPATCH_INTERNAL_TIMEOUT_MS),
-      );
+      const poll =
+        observed !== undefined
+          ? observed
+          : await runEvalJson<DispatchPollResult | null>(
+              directDev,
+              buildDispatchPollCode(nonce),
+              internalOptions(),
+            );
 
       if (poll === null || poll.installId !== installId) {
         throw contextReset(installId);
       }
 
       if (poll.state === "done" && poll.reply !== null) {
-        return synthesizeExecResult(ctx.bin, directArgv, poll.reply);
+        return complete(poll.reply);
       }
 
       if (poll.state === "pending") {
@@ -638,7 +654,7 @@ export async function runRecoverableArgv(
         // nonce). Resend.
         completedPolls = 0;
         shouldSend = true;
-        await sleep(Math.max(0, Math.min(DISPATCH_POLL_INTERVAL_MS, remaining())));
+        await pause(DISPATCH_POLL_INTERVAL_MS);
         continue;
       }
     } catch (error) {
@@ -649,9 +665,16 @@ export async function runRecoverableArgv(
     }
 
     const pollDelayMs = dispatchPollDelayMs(++completedPolls);
-    await sleep(Math.max(0, Math.min(pollDelayMs, remaining())));
+    await pause(pollDelayMs);
   }
 
+  signal?.throwIfAborted();
+  if (shouldSend && !unknownFateAttempts)
+    throw fail(
+      "undelivered",
+      "The deadline elapsed before delivery. The command did not execute",
+      lastError,
+    );
   if (confirmedRunning) {
     throw fail(
       "still-pending",

@@ -1,3 +1,4 @@
+import { remainingOptions } from "../core/deadline";
 import path from "node:path";
 
 import { ObsidianCommandDispatchError, ObsidianCommandError } from "../core/errors";
@@ -20,8 +21,6 @@ import type {
 import { runEvalJson } from "../dev/eval-json";
 import { createJsonFile } from "../vault/json-file";
 
-const MAX_TOGGLE_SENDS = 2;
-
 // Obsidian saves a plugin toggle through a debounced `requestSaveConfig` (1 s
 // for community plugins, 0.5 s for core plugins), so `community-plugins.json`
 // and `core-plugins.json` trail the live registries. Stopping or restarting
@@ -33,7 +32,11 @@ const MAX_TOGGLE_SENDS = 2;
 const SAVE_PLUGIN_CONFIG_CODE =
   "Promise.all([app.plugins.requestSaveConfig.run(),app.internalPlugins.requestSaveConfig.run()]).then(()=>app.vault.adapter.exists(app.vault.configDir)).then(()=>true)";
 
-export function createPluginHandle(client: ObsidianClient, id: string): PluginHandle {
+export function createPluginHandle(
+  client: ObsidianClient,
+  id: string,
+  defaults?: ExecOptions,
+): PluginHandle {
   async function resolveDataPath() {
     const vaultPath = await client.vaultPath();
     return path.join(vaultPath, ".obsidian", "plugins", id, "data.json");
@@ -64,7 +67,18 @@ export function createPluginHandle(client: ObsidianClient, id: string): PluginHa
   ): Promise<void> {
     const command = enabled ? "plugin:enable" : "plugin:disable";
 
-    for (let send = 1; ; send += 1) {
+    execOptions = remainingOptions({
+      timeoutMs: options.timeoutMs ?? defaults?.timeoutMs,
+      signal: options.signal ?? defaults?.signal,
+      ...execOptions,
+    });
+    const deadline = Date.now() + (execOptions.timeoutMs ?? Infinity);
+    const remaining = () =>
+      Number.isFinite(deadline)
+        ? { ...execOptions, timeoutMs: Math.max(0, deadline - Date.now()) }
+        : execOptions;
+    while (true) {
+      execOptions.signal?.throwIfAborted();
       let served: ExecResult | undefined;
       let sendError: unknown;
 
@@ -73,16 +87,18 @@ export function createPluginHandle(client: ObsidianClient, id: string): PluginHa
         served = await client.exec(
           command,
           { filter: options.filter, id },
-          { ...execOptions, allowNonZeroExit: false },
+          { ...remaining(), allowNonZeroExit: false },
         );
       } catch (error) {
         sendError = error;
       }
 
-      const flag = await readEnabledFlag(execOptions);
+      execOptions.signal?.throwIfAborted();
+      if (sendError && Date.now() >= deadline) throw sendError;
+      const flag = await readEnabledFlag(remaining());
 
       if (flag === enabled) {
-        await client.dev.evalJsonAsync(SAVE_PLUGIN_CONFIG_CODE, execOptions);
+        await client.dev.evalJsonAsync(SAVE_PLUGIN_CONFIG_CODE, remaining());
         return;
       }
 
@@ -95,12 +111,12 @@ export function createPluginHandle(client: ObsidianClient, id: string): PluginHa
       }
 
       // A second enable during Obsidian's `loadPlugin` read of main.js would load the plugin twice.
-      const stillRunning =
-        sendError instanceof ObsidianCommandDispatchError && sendError.reason === "still-pending";
-
-      if (send === MAX_TOGGLE_SENDS || stillRunning) {
-        throw sendError;
-      }
+      const undelivered =
+        sendError instanceof ObsidianCommandDispatchError
+          ? sendError.reason === "undelivered"
+          : sendError instanceof ObsidianCommandError && sendError.result.exitCode !== 0;
+      if (!undelivered || flag === null || Date.now() >= deadline) throw sendError;
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
   }
 

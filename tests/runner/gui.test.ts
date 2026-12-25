@@ -23,7 +23,7 @@ async function launches(
     env,
     platform: "darwin" as const,
     vaultPath: profileRoot,
-    obsidianApp: "/usr/bin/true",
+    obsidianApp: process.execPath,
   };
   return {
     execFile,
@@ -40,7 +40,10 @@ async function launches(
         { execFile, platform: "darwin", env },
       ),
     capture: async () =>
-      runCaptureInstance(captureLaunchCommand(options, resolveCaptureProfile(options))),
+      runCaptureInstance({
+        ...captureLaunchCommand(options, resolveCaptureProfile(options)),
+        args: ["-e", "process.exit(0)"],
+      }),
   };
 }
 

@@ -677,9 +677,9 @@ describe("plugin lifecycle under lost CLI replies", () => {
     expect(app.isEnabled()).toBe(false);
   });
 
-  test("enable resends when the first request never reached Obsidian", async () => {
+  test("enable retries confirmed connection failures beyond two sends", async () => {
     const { app, plugin } = createLifecycleFixture(false);
-    app.failNext("plugin:enable", "lose-request");
+    app.failNext("plugin:enable", "connect-fail", "connect-fail");
 
     await plugin.enable();
 
@@ -733,14 +733,14 @@ describe("plugin lifecycle under lost CLI replies", () => {
     ]);
   });
 
-  test("enable gives up after a resend also goes unanswered", async () => {
+  test("enable never resends an ambiguous timeout", async () => {
     const { app, plugin } = createLifecycleFixture(false);
-    app.failNext("plugin:enable", "lose-request", "lose-request");
+    app.failNext("plugin:enable", "lose-request");
 
     await expect(plugin.enable()).rejects.toBeInstanceOf(ObsidianCommandTimeoutError);
 
     expect(app.isEnabled()).toBe(false);
-    expect(app.calls.filter((call) => call.startsWith("plugin:enable"))).toHaveLength(2);
+    expect(app.calls.filter((call) => call.startsWith("plugin:enable"))).toHaveLength(1);
   });
 
   test("reload throws when Obsidian fails to reload an enabled plugin", async () => {

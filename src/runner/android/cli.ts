@@ -1,3 +1,4 @@
+import { deadlineSignal } from "../../core/deadline";
 import path from "node:path";
 import process from "node:process";
 
@@ -56,7 +57,7 @@ function resolveAndroidOptions(
   const worktreePath = path.resolve(cwd, asString(parsed.options.worktree) ?? ".");
   const vaultName =
     asString(parsed.options.vault) ??
-    `${config.vaultPrefix}-${slugify(path.basename(worktreePath))}`;
+    `${config.vaultPrefix}-${slugify(path.basename(worktreePath), `${config.vaultPrefix}-`)}`;
   const data = asString(parsed.options.data);
   return {
     vaultName,
@@ -134,8 +135,19 @@ export async function runAndroidCli(
   }
 
   const options = resolveAndroidOptions(parsed, config, cwd);
-  const ensureDeps: AndroidEnsureDependencies = deps.ensureDeps ?? {
+  const ensureDeps: AndroidEnsureDependencies = {
     adb: { execFile: execFileAdb },
+    ...deps.ensureDeps,
+  };
+  const signal = deadlineSignal(ensureDeps.timeoutMs, ensureDeps.signal);
+  ensureDeps.signal = signal;
+  ensureDeps.cdp = {
+    ...ensureDeps.cdp,
+    signal: ensureDeps.cdp?.signal ? AbortSignal.any([signal, ensureDeps.cdp.signal]) : signal,
+  };
+  ensureDeps.adb = {
+    ...ensureDeps.adb,
+    signal: ensureDeps.adb.signal ? AbortSignal.any([signal, ensureDeps.adb.signal]) : signal,
   };
   const machine = options.printEnv || options.json;
   const humanWrite = machine ? err : out;
@@ -185,7 +197,9 @@ export async function runAndroidCli(
       const connect = deps.connectCdp ?? CdpClient.connect.bind(CdpClient);
       const client = await connect(result.cdpPort, ensureDeps.cdp ?? {});
       try {
-        const evaluated = await client.evaluate(code);
+        const evaluated = await client.evaluate(code, {
+          signal: ensureDeps.cdp.signal,
+        });
         if (evaluated.exception) {
           if (options.json) emit(out, JSON.stringify({ exception: evaluated.exception }));
           emit(err, `Evaluation failed: ${evaluated.exception}`);
@@ -200,7 +214,7 @@ export async function runAndroidCli(
         }
         return 0;
       } finally {
-        client.close();
+        await client.close();
       }
     }
   }

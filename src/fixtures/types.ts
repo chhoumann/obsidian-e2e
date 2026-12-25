@@ -11,6 +11,7 @@ import type {
 import type { TestAPI } from "vitest";
 
 export interface SharedVaultLockOptions {
+  signal?: AbortSignal;
   heartbeatMs?: number;
   lockRoot?: string;
   onBusy?: "fail" | "wait";

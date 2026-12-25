@@ -128,6 +128,6 @@ describe("CdpClient protocol errors", () => {
       ok: true,
     });
     expect(callCount).toBe(2);
-    client.close();
+    await client.close();
   });
 });

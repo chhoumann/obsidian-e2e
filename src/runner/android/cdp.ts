@@ -33,6 +33,8 @@ export interface CdpDependencies {
 export interface CdpSocket {
   send(data: string): void;
   close(): void;
+  /** Resolves after the WebSocket close handshake, when supported. */
+  closed?: Promise<void>;
   onMessage(listener: (data: string) => void): void;
   /** Optional: lets pending calls fail fast instead of hanging when the socket drops. */
   onClose?(listener: () => void): void;
@@ -44,16 +46,12 @@ export interface CdpEvaluateResult {
 }
 
 export interface CdpCallOptions {
-  /** Maximum time to wait for a CDP reply before failing (defaults to 30s). */
+  signal?: AbortSignal;
   timeoutMs?: number;
 }
 
-const DEFAULT_CALL_TIMEOUT_MS = 30_000;
-const EVALUATE_TIMEOUT_MS = 120_000;
-const EVALUATE_TRANSPORT_SLACK_MS = 5_000;
-
-const defaultFetchJson = async (url: string): Promise<unknown> => {
-  const response = await fetch(url);
+const defaultFetchJson = async (url: string, signal?: AbortSignal): Promise<unknown> => {
+  const response = await fetch(url, { signal });
   return (await response.json()) as unknown;
 };
 
@@ -79,6 +77,10 @@ const defaultConnect = async (url: string, signal?: AbortSignal): Promise<CdpSoc
     signal?.addEventListener("abort", onAbort, { once: true });
   }).finally(() => signal?.removeEventListener("abort", onAbort));
   return {
+    closed: new Promise<void>((resolve) => {
+      if (ws.readyState === WebSocket.CLOSED) resolve();
+      else ws.addEventListener("close", () => resolve(), { once: true });
+    }),
     send: (data) => ws.send(data),
     close: () => ws.close(),
     onMessage: (listener) =>
@@ -130,7 +132,11 @@ export class CdpClient {
     const fetchJson = deps.fetchJson ?? defaultFetchJson;
     const connect = deps.connect ?? defaultConnect;
 
-    const targets = (await fetchJson(`http://localhost:${cdpPort}/json`)) as CdpTargetInfo[];
+    deps.signal?.throwIfAborted();
+    const targets = (await fetchJson(
+      `http://localhost:${cdpPort}/json`,
+      deps.signal,
+    )) as CdpTargetInfo[];
     const page = deps.selectTarget
       ? deps.selectTarget(targets)
       : targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
@@ -143,15 +149,21 @@ export class CdpClient {
           `and the port forwarded to its webview devtools socket?`,
       );
     }
-    return new CdpClient(await connect(page.webSocketDebuggerUrl, deps.signal));
+    const socket = await connect(page.webSocketDebuggerUrl, deps.signal);
+    if (deps.signal?.aborted) {
+      socket.close();
+      deps.signal.throwIfAborted();
+    }
+    return new CdpClient(socket);
   }
 
   private send(
     method: string,
     params: Record<string, unknown>,
-    timeoutMs: number = DEFAULT_CALL_TIMEOUT_MS,
+    { timeoutMs, signal }: CdpCallOptions = {},
   ): Promise<Record<string, unknown>> {
-    return new Promise((resolve) => {
+    signal?.throwIfAborted();
+    return new Promise((resolve, reject) => {
       if (this.closed) {
         resolve({ error: { message: "CDP socket closed" } });
         return;
@@ -163,17 +175,28 @@ export class CdpClient {
           clearTimeout(timer);
           timer = undefined;
         }
+        signal?.removeEventListener("abort", abort);
         this.pending.delete(id);
         resolve(message);
       };
-      if (Number.isFinite(timeoutMs)) {
+      const abort = () => {
+        reject(signal?.reason);
+        finish({});
+      };
+      signal?.addEventListener("abort", abort, { once: true });
+      if (timeoutMs !== undefined && Number.isFinite(timeoutMs)) {
         const clampedMs = Math.max(0, timeoutMs);
         timer = setTimeout(() => {
           finish({ error: { message: `CDP ${method} timed out after ${clampedMs}ms` } });
         }, clampedMs);
       }
       this.pending.set(id, finish);
-      this.socket.send(JSON.stringify({ id, method, params }));
+      try {
+        this.socket.send(JSON.stringify({ id, method, params }));
+      } catch (error) {
+        reject(error);
+        finish({});
+      }
     });
   }
 
@@ -183,16 +206,15 @@ export class CdpClient {
    * can surface them with context.
    */
   async evaluate(expression: string, options?: CdpCallOptions): Promise<CdpEvaluateResult> {
-    const evalTimeoutMs = options?.timeoutMs ?? EVALUATE_TIMEOUT_MS;
     const response = await this.send(
       "Runtime.evaluate",
       {
         expression,
         awaitPromise: true,
         returnByValue: true,
-        timeout: evalTimeoutMs,
+        timeout: options?.timeoutMs,
       },
-      evalTimeoutMs + EVALUATE_TRANSPORT_SLACK_MS,
+      options,
     );
     // A top-level protocol error (evaluation timeout, destroyed execution
     // context, ...) carries no `result` at all; without this it would read as
@@ -226,7 +248,7 @@ export class CdpClient {
     params: Record<string, unknown> = {},
     options?: CdpCallOptions,
   ): Promise<Record<string, unknown>> {
-    const response = await this.send(method, params, options?.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS);
+    const response = await this.send(method, params, options);
     const protocolError = response.error as { message?: string } | undefined;
     if (protocolError) {
       throw new Error(`CDP ${method} failed: ${protocolError.message ?? "unknown error"}`);
@@ -243,13 +265,16 @@ export class CdpClient {
   }
 
   /** Close the socket; pending calls fail immediately rather than waiting on it. */
-  close(): void {
+  async close(): Promise<void> {
+    if (this.closed) return this.socket.closed;
     this.closed = true;
     const resolvers = Array.from(this.pending.values());
     this.pending.clear();
     for (const resolve of resolvers) {
       resolve({ error: { message: "CDP socket closed" } });
     }
+    this.listeners.clear();
     this.socket.close();
+    return this.socket.closed;
   }
 }

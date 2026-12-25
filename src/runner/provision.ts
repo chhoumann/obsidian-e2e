@@ -39,7 +39,9 @@ export function resolveProvisionOptions(
   cwd: string = process.cwd(),
 ): ProvisionOptions {
   const worktreePath = path.resolve(cwd, raw.worktree ?? ".");
-  const vaultName = raw.vault ?? `${config.vaultPrefix}-${slugify(path.basename(worktreePath))}`;
+  const vaultName =
+    raw.vault ??
+    `${config.vaultPrefix}-${slugify(path.basename(worktreePath), `${config.vaultPrefix}-`)}`;
   const rootPath = raw.root ? path.resolve(cwd, raw.root) : path.join(worktreePath, DEFAULT_ROOT);
   const vaultPath = path.resolve(rootPath, vaultName);
   const dataPath = raw.data ? path.resolve(cwd, raw.data) : undefined;

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { executeCommand } from "../core/transport";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -10,34 +10,24 @@ export async function runTool(
   signal?: AbortSignal,
 ): Promise<string> {
   if (signal?.aborted) throw new Error(`${file} cancelled`);
-  // Not execFile's own `signal`: that rejects immediately while ffmpeg keeps
-  // running (and finalizing its output) for seconds. SIGKILL it instead and
-  // settle only once it has exited, so callers can safely delete partials.
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      file,
-      [...args],
-      { maxBuffer: 16 * 1024 * 1024 },
-      (error, stdout, stderr) => {
-        signal?.removeEventListener("abort", onAbort);
-        if (!error) {
-          resolve(stdout);
-          return;
-        }
-        const err = error as NodeJS.ErrnoException;
-        if (signal?.aborted) reject(new Error(`${file} cancelled`));
-        else if (err.code === "ENOENT") {
-          reject(
-            new Error(
-              `${file} is not installed (Debian/Ubuntu: apt-get install ${file === "ffprobe" ? "ffmpeg" : file})`,
-            ),
-          );
-        } else reject(new Error(`${file} failed: ${(stderr || err.message).trim()}`));
-      },
-    );
-    const onAbort = () => child.kill("SIGKILL");
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
+  try {
+    const { stdout, stderr, exitCode } = await executeCommand({
+      bin: file,
+      argv: [...args],
+      signal,
+      allowNonZeroExit: true,
+    });
+    if (exitCode) throw new Error(`${file} failed: ${stderr.trim() || "exit " + exitCode}`);
+    return stdout;
+  } catch (error) {
+    if (signal?.aborted) throw new Error(`${file} cancelled`, { cause: error });
+    if ((error as NodeJS.ErrnoException).code === "ENOENT")
+      throw new Error(
+        `${file} is not installed (Debian/Ubuntu: apt-get install ${file === "ffprobe" ? "ffmpeg" : file})`,
+        { cause: error },
+      );
+    throw error;
+  }
 }
 
 /**

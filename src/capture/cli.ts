@@ -69,9 +69,6 @@ export function parseCaptureArgs(argv: readonly string[], spec: Spec): CaptureAr
   return { flags, positionals, command: [] };
 }
 
-/** Grace before SIGKILL when a timed-out or cancelled record command ignores its signal. */
-const KILL_GRACE_MS = 3000;
-
 const CONNECT = { numbers: ["port", "timeout"], values: ["window"] };
 
 const SPECS: Record<string, Spec> = {
@@ -121,11 +118,11 @@ obsidian CLI, or 'capture type'.
   screenshot <out.png> [--modal | --selector <css> | --rect-js <expr>] [--pad <px>]
              [--expand] [--clean]
       Crop in Chromium at the real DPR; fails if the target is off-screen.
-  type <text> [--selector <css>] [--delay 70] [--wait 5000]
+  type <text> [--selector <css>] [--delay 70] [--wait <ms>]
       In-page paced typing (keeps recordings real-time). Waits up to --wait ms
       for the selector / an editable element to have focus.
   record <out.webm|out.mp4> [--fps 10] [--cursor] [--backend auto|x11|screencast]
-         [--max-seconds 300] -- <command...>
+         [--max-seconds <seconds>] -- <command...>
       Record while <command> runs (env OBSIDIAN_E2E_CDP_PORT is set for it).
       auto = x11grab (smoothest) on the private Xvfb display of \`capture launch\`,
       else CDP screencast; --backend x11 forces x11grab on any X display.
@@ -187,6 +184,8 @@ export async function runCaptureCli(
   const port =
     num(flags, "port") ??
     (env.OBSIDIAN_E2E_CDP_PORT ? Number(env.OBSIDIAN_E2E_CDP_PORT) : undefined);
+  const timeout = num(flags, "timeout");
+  const deadline = Date.now() + (timeout ?? Infinity);
   const connect = () =>
     connectCapture({ port, timeoutMs: num(flags, "timeout"), window: str(flags, "window") });
 
@@ -228,6 +227,7 @@ export async function runCaptureCli(
       try {
         json(
           await prepareCapture(client, {
+            timeoutMs: Math.max(0, deadline - Date.now()),
             width: num(flags, "width"),
             height: num(flags, "height"),
             scale: num(flags, "scale"),
@@ -239,7 +239,7 @@ export async function runCaptureCli(
           }),
         );
       } finally {
-        client.close();
+        await client.close();
       }
       return 0;
     }
@@ -268,7 +268,7 @@ export async function runCaptureCli(
           }),
         );
       } finally {
-        client.close();
+        await client.close();
       }
       return 0;
     }
@@ -279,10 +279,10 @@ export async function runCaptureCli(
         await typeText(client, positionals[0]!, {
           selector: str(flags, "selector"),
           delayMs: num(flags, "delay"),
-          waitMs: num(flags, "wait"),
+          waitMs: Math.min(num(flags, "wait") ?? Infinity, Math.max(0, deadline - Date.now())),
         });
       } finally {
-        client.close();
+        await client.close();
       }
       return 0;
     }
@@ -353,15 +353,15 @@ async function recordAroundCommand(
   // everything (including temp-frame cleanup) is done.
   let received: NodeJS.Signals | undefined;
   const cancel = new AbortController();
-  let stopping = false;
+
   const onSignal = (signal: NodeJS.Signals) => () => {
+    const repeated = received !== undefined;
     received ??= signal;
     cancel.abort();
     // While finalizing, a hung CDP reply must not block cleanup: closing the
     // client fails any pending call immediately.
-    if (stopping) client.close();
-    killTree(signal);
-    setTimeout(() => killTree("SIGKILL"), KILL_GRACE_MS).unref();
+    void client.close();
+    killTree(repeated ? "SIGKILL" : signal);
   };
   const onInt = onSignal("SIGINT");
   const onTerm = onSignal("SIGTERM");
@@ -390,16 +390,7 @@ async function recordAroundCommand(
     });
     recording = await Promise.race([starting, cancelled]);
     if (!recording || received) {
-      // Setup sees the same signal: wait (bounded) for it to unwind so no
-      // recorder process or temp directory outlives this return.
-      let settleTimer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        starting.then((late) => late.abort()).catch(() => {}),
-        new Promise<void>((resolve) => {
-          settleTimer = setTimeout(resolve, 5000);
-        }),
-      ]).finally(() => clearTimeout(settleTimer));
-      await recording?.abort();
+      await starting.then((late) => late.abort()).catch(() => {});
       recording = undefined;
       err(`capture record: cancelled by ${received} before the take started\n`);
       return signalStatus(received ?? "SIGTERM");
@@ -422,15 +413,16 @@ async function recordAroundCommand(
     };
     if (received) killTree(received);
     let timedOut = false;
-    const timer = setTimeout(
-      () => {
-        timedOut = true;
-        killTree("SIGTERM");
-        // A command that ignores SIGTERM must not keep the recording open.
-        setTimeout(() => killTree("SIGKILL"), KILL_GRACE_MS).unref();
-      },
-      (num(flags, "max-seconds") ?? 300) * 1000,
-    );
+    const seconds = num(flags, "max-seconds");
+    const timer =
+      seconds === undefined
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            cancel.abort();
+            void client.close();
+            killTree("SIGKILL");
+          }, seconds * 1000);
     const status = await new Promise<number>((resolve) => {
       child.on("error", (error) => {
         err(`capture record: failed to run ${file}: ${error.message}\n`);
@@ -454,7 +446,7 @@ async function recordAroundCommand(
     }
     const current = recording;
     recording = undefined;
-    stopping = true;
+
     try {
       json(await current.stop({ signal: cancel.signal }));
     } catch (error) {
@@ -469,6 +461,6 @@ async function recordAroundCommand(
     process.off("SIGINT", onInt);
     process.off("SIGTERM", onTerm);
     process.off("SIGHUP", onHup);
-    client.close();
+    await client.close();
   }
 }

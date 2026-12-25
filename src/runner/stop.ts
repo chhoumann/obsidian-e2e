@@ -1,10 +1,9 @@
-import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
-import { promisify } from "node:util";
 
 import { WaitForTimeoutError, errorHasCode, isRecord } from "../core/errors";
+import { executeCommand } from "../core/transport";
 import { sleep, waitForValue } from "../core/wait";
 import { pathExists } from "./fs-utils";
 import { assertSecureDirIfPresent } from "./security";
@@ -19,11 +18,8 @@ import type {
   StopResult,
 } from "./types";
 
-const execFileAsync = promisify(execFile);
-
-// Window we give a SIGTERM'd Obsidian tree to exit cleanly before escalating to
-// SIGKILL. Electron tears down its helper processes in well under a second.
-export const TERM_GRACE_MS = 3_000;
+/** By default wait for actual exit. Callers may opt into escalation via graceMs. */
+export const TERM_GRACE_MS: number = Infinity;
 export const TERM_POLL_MS = 100;
 
 // Every per-worktree instance dir is `<profile-root>/<vaultName>-<12 hex>` (see
@@ -135,9 +131,11 @@ function assertSafeInstancePath(instancePath: string, profileRoot: string | unde
   }
 }
 
-async function defaultRunPs(): Promise<string> {
-  const { stdout } = await execFileAsync("ps", ["-axww", "-o", "pid=,ppid=,command="], {
-    maxBuffer: 16 * 1024 * 1024,
+async function defaultRunPs(signal?: AbortSignal): Promise<string> {
+  const { stdout } = await executeCommand({
+    bin: "ps",
+    signal,
+    argv: ["-axww", "-o", "pid=,ppid=,command="],
   });
   return stdout;
 }
@@ -197,7 +195,7 @@ export async function stopInstance(
   const {
     dryRun = false,
     kill = process.kill.bind(process),
-    runPs = defaultRunPs,
+    runPs = () => defaultRunPs(options.signal),
     removeDir = (dir: string) => fs.rm(dir, { recursive: true, force: true }),
     selfPid = process.pid,
     graceMs = TERM_GRACE_MS,
@@ -214,27 +212,28 @@ export async function stopInstance(
     return { instancePath, pids, terminated: [], killed: [], removed: false };
   }
 
-  signalPids(pids, "SIGTERM", kill);
+  options.signal?.throwIfAborted();
+  const terminated = signalPids(pids, "SIGTERM", kill);
 
   // Recheck liveness at least once after SIGTERM before escalating: `waitForValue`
   // executes at least one attempt even when `graceMs` is 0, so a process that
   // exits right after SIGTERM is never needlessly SIGKILLed. Unexpected kill(0)
   // errors (e.g. EIO) propagate via `catchErrors: false`.
-  let survivors = pids;
+  let survivors = terminated;
   if (survivors.length > 0) {
     try {
       await waitForValue(
-        async () => {
-          await sleep(pollMs);
+        () => {
           survivors = survivors.filter((pid) => pidAlive(pid, kill));
           return survivors.length === 0;
         },
         {
           catchErrors: false,
-          intervalMs: 0,
+          intervalMs: pollMs,
           message: `processes for ${instancePath} to exit`,
           now: monotonicNow,
           sleep,
+          signal: options.signal,
           timeoutMs: graceMs,
         },
       );
@@ -244,11 +243,20 @@ export async function stopInstance(
       }
     }
   }
+  options.signal?.throwIfAborted();
   const killed = survivors.length > 0 ? signalPids(survivors, "SIGKILL", kill) : [];
 
+  if (killed.length) {
+    await waitForValue(() => killed.every((pid) => !pidAlive(pid, kill)), {
+      catchErrors: false,
+      intervalMs: pollMs,
+      signal: options.signal,
+      message: `killed processes for ${instancePath} to exit`,
+    });
+  }
   await removeDir(instancePath);
 
-  return { instancePath, pids, terminated: pids, killed, removed: true };
+  return { instancePath, pids, terminated, killed, removed: true };
 }
 
 // Reads the vault paths an instance registered in its private obsidian.json.

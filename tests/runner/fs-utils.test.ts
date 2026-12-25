@@ -25,8 +25,8 @@ describe("slugify", () => {
     expect(slugify("My Feature/Branch!")).toBe("my-feature-branch");
   });
 
-  test("caps at 80 characters", () => {
-    expect(slugify("a".repeat(200))).toHaveLength(80);
+  test("reserves filename bytes for the vault prefix", () => {
+    expect(slugify("a".repeat(300), "é-")).toHaveLength(252);
   });
 
   test("falls back to worktree when nothing usable remains", () => {
