@@ -2,10 +2,12 @@ import { spawn as realSpawn } from "node:child_process";
 import path from "node:path";
 import process from "node:process";
 
+import { deadlineSignal } from "../core/deadline";
 import { commandErrorMessage } from "../core/errors";
 import { privateHomeEnv } from "../env/resolve-env";
 import {
   parseArgs,
+  parseNumber,
   SHARED_BOOLEAN_OPTIONS,
   SHARED_VALUE_OPTIONS,
   type ArgsParserSpec,
@@ -17,7 +19,12 @@ import {
   guardWarmInstance as realGuardWarmInstance,
 } from "./ensure";
 import { INSTANCE_MARKER_FILE, resolveInstanceOptions, toInstanceShellExports } from "./instance";
-import { isInstanceReady, type ObsidianExecDependencies, waitForMobileEmulation } from "./launch";
+import {
+  InstanceTimeoutError,
+  isInstanceReady,
+  type ObsidianExecDependencies,
+  waitForMobileEmulation,
+} from "./launch";
 import {
   provisionShellExports,
   provisionVault as realProvisionVault,
@@ -79,7 +86,7 @@ const PROVISION_SPEC: ArgsParserSpec = {
 };
 
 const START_SPEC: ArgsParserSpec = {
-  valueOptions: SHARED_VALUE_OPTIONS,
+  valueOptions: { ...SHARED_VALUE_OPTIONS, "--timeout": "timeout" },
   booleanOptions: {
     ...SHARED_BOOLEAN_OPTIONS,
     "--print-env": "printEnv",
@@ -96,7 +103,7 @@ const STOP_SPEC: ArgsParserSpec = {
 };
 
 const RUN_SPEC: ArgsParserSpec = {
-  valueOptions: SHARED_VALUE_OPTIONS,
+  valueOptions: { ...SHARED_VALUE_OPTIONS, "--timeout": "timeout" },
   booleanOptions: {
     ...SHARED_BOOLEAN_OPTIONS,
     "--reload": "reload",
@@ -266,7 +273,14 @@ async function runStart(
   );
 
   const machine = options.printEnv || options.json;
-  const result = await bringUpInstance(options, config, deps, machine ? err : out);
+  const exec = withTimeout(parsed, deps.exec);
+  const result = await bringUpInstance(
+    options,
+    config,
+    { ...deps, exec },
+    machine ? err : out,
+    err,
+  );
 
   const state = !result.launched ? "prepared" : result.reused ? "reused" : "launched";
   emit(
@@ -389,19 +403,20 @@ async function runRun(
   // that was disabled on purpose. `--reload` (and `start`) redeploy explicitly.
   // The read-only version guard still runs, so a mid-session update fails closed.
   let warm = false;
+  const exec = withTimeout(parsed, deps.exec);
   if (parsed.options.reload !== true) {
     // Validate the root, then the instance dir (parent-first), before the socket
     // probe, marker read, or forwarded command follow any path inside it.
     await ensureSecureDir(options.profileRoot);
     await assertSecureDirIfPresent(options.instancePath);
-    warm = await isInstanceReady(options, deps.exec);
+    warm = await isInstanceReady(options, exec);
     if (warm) {
       const guardWarmInstance = deps.guardWarmInstance ?? realGuardWarmInstance;
       await guardWarmInstance(options, { log: (message) => emit(err, message) });
     }
   }
   if (!warm) {
-    await bringUpInstance(options, config, deps, options.json ? err : out);
+    await bringUpInstance(options, config, { ...deps, exec }, options.json ? err : out, err);
   }
 
   const code = await spawnObsidian(options, command, deps);
@@ -412,6 +427,22 @@ async function runRun(
     await waitForMobileEmulation(options, mode === "on", deps.exec);
   }
   return code;
+}
+
+/** Count `--timeout` from now: each read of `timeoutMs` is what is left of it. */
+function withTimeout(
+  parsed: ParsedArgs,
+  exec: ObsidianExecDependencies = {},
+): ObsidianExecDependencies {
+  const value = asString(parsed.options.timeout);
+  if (value === undefined) return exec;
+  const deadline = Date.now() + parseNumber("--timeout", value);
+  return {
+    ...exec,
+    get timeoutMs() {
+      return Math.max(0, deadline - Date.now());
+    },
+  };
 }
 
 /**
@@ -425,6 +456,7 @@ async function bringUpInstance(
   config: ResolvedRunnerConfig,
   deps: CliDependencies,
   humanWrite: (text: string) => void,
+  err: (text: string) => void,
 ) {
   const ensure = deps.ensureObsidianInstance ?? realEnsureObsidianInstance;
   const reapOrphanedInstances = deps.reapOrphanedInstances ?? realReapOrphanedInstances;
@@ -435,12 +467,27 @@ async function bringUpInstance(
     markerFile: INSTANCE_MARKER_FILE,
     exceptInstancePath: options.instancePath,
     log: (message) => emit(humanWrite, message),
+    signal: deadlineSignal(deps.exec?.timeoutMs),
   });
 
-  return ensure(options, config, {
-    exec: { env: deps.env, ...deps.exec },
-    log: (message) => emit(humanWrite, message),
-  });
+  try {
+    return await ensure(options, config, {
+      exec: { env: deps.env, ...deps.exec },
+      log: (message) => emit(humanWrite, message),
+      progress: (message) => emit(err, message),
+    });
+  } catch (error) {
+    if (error instanceof InstanceTimeoutError) {
+      const stopInstance = deps.stopInstance ?? realStopInstance;
+      // Exits in under 0.5 s even with a frozen renderer; past the caller's
+      // limit, one that ignores SIGTERM must not hold the command open.
+      await stopInstance(options.instancePath, {
+        graceMs: 3_000,
+        profileRoot: options.profileRoot,
+      });
+    }
+    throw error;
+  }
 }
 
 function emit(write: (text: string) => void, line: string): void {
@@ -509,6 +556,11 @@ const SHARED_FLAGS = [
   "  --help                  show this help",
 ].join("\n");
 
+const TIMEOUT_FLAG = [
+  "  --timeout <ms>          stop the instance and fail if it is not ready in time",
+  "                          (default: no limit)",
+].join("\n");
+
 function topLevelHelp(): string {
   return [
     "obsidian-e2e <provision|start|stop|run> [flags] [-- <obsidian command>]",
@@ -552,6 +604,7 @@ function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture">):
         "",
         "Flags:",
         SHARED_FLAGS,
+        TIMEOUT_FLAG,
         "  --print-env             emit `export OBSIDIAN_E2E_*` lines on stdout for eval",
         "  --no-launch             prepare the profile only; do not launch or verify",
         "  --headless-only         never open a visible macOS window",
@@ -585,6 +638,8 @@ function subcommandHelp(subcommand: Exclude<Subcommand, "android" | "capture">):
         "",
         "Flags:",
         SHARED_FLAGS,
+        TIMEOUT_FLAG,
+        "                          (does not limit the forwarded command)",
         "  --reload                redeploy like `start` first: reload and verify the plugin",
         "  --headless-only         never open a visible macOS window",
         "                          (OBSIDIAN_E2E_HEADLESS_ONLY=1)",

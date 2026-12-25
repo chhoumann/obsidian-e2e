@@ -168,6 +168,34 @@ describe("stopInstance", () => {
     expect(result).toMatchObject({ killed: [], removed: true });
   });
 
+  it("stops a process that started after the scan before removing the profile", async () => {
+    const instancePath = "/tmp/quickadd-obsidian-e2e/quickadd-foo-0123456789ab";
+    const scans = [
+      `  100     1 xvfb-run obsidian --user-data-dir=${instancePath}/home`,
+      `  101     1 Xvfb :99 -screen 0 1x1x24 -auth ${instancePath}/Xauthority`,
+    ];
+    const events: string[] = [];
+    const alive = new Set([100, 101]);
+
+    const result = await stopInstance(instancePath, {
+      runPs: async () => scans.shift() ?? "",
+      kill: (pid, signal) => {
+        if (signal !== 0) {
+          events.push(`${signal} ${pid}`);
+          alive.delete(pid);
+        } else if (!alive.has(pid)) {
+          throw Object.assign(new Error("gone"), { code: "ESRCH" });
+        }
+      },
+      removeDir: async () => {
+        events.push("remove");
+      },
+    });
+
+    expect(events).toEqual(["SIGTERM 100", "SIGTERM 101", "remove"]);
+    expect(result.terminated).toEqual([100, 101]);
+  });
+
   it("escalates to SIGKILL for survivors of SIGTERM", async () => {
     const { calls, kill } = makeKillSpy({ alive: true });
     const result = await stopInstance(INSTANCE, {

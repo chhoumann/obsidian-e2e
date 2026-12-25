@@ -27,6 +27,11 @@ const CLI_SOCKET_FILE = ".obsidian-cli.sock";
 // sockaddr_un.sun_path holds 108 bytes, including the terminating NUL.
 const MAX_LINUX_SOCKET_PATH_BYTES = 107;
 
+/** The caller's limit ran out before the instance was ready. */
+export class InstanceTimeoutError extends Error {
+  override name = "InstanceTimeoutError";
+}
+
 export interface ExecFileResult {
   stdout: string;
   stderr: string;
@@ -72,6 +77,8 @@ export interface ObsidianExecDependencies {
   sleep?: (ms: number) => Promise<void>;
   timeoutMs?: number;
   intervalMs?: number;
+  /** Called with the latest result each time a readiness poll is not done yet. */
+  onPending?: (lastResult: string) => void;
   /** Injectable owner uid for the launch-time secure-dir guard. */
   currentUid?: number | null;
 }
@@ -367,6 +374,44 @@ export async function isInstanceReady(
 }
 
 /**
+ * Poll until `probe` returns something ready. A string says why it is not, and
+ * the last one ends up in the error when the deadline passes.
+ */
+async function pollInstance<T extends object>(
+  probe: (timeout: number | undefined) => Promise<T | string>,
+  failure: string,
+  deps: ObsidianExecDependencies | undefined,
+  { intervalMs = deps?.intervalMs, timeoutMs = deps?.timeoutMs } = {},
+): Promise<T> {
+  let lastResult = "";
+  try {
+    return await waitForValue(
+      async ({ remainingMs }) => {
+        const result = await probe(Number.isFinite(remainingMs) ? remainingMs : undefined).catch(
+          commandErrorMessage,
+        );
+        if (typeof result !== "string") return result;
+        lastResult = result;
+        deps?.onPending?.(lastResult);
+        return false;
+      },
+      {
+        intervalMs,
+        signal: deps?.signal,
+        now: resolveNow(deps),
+        sleep: resolveSleep(deps),
+        timeoutMs,
+      },
+    );
+  } catch (error) {
+    if (error instanceof WaitForTimeoutError) {
+      throw new InstanceTimeoutError(`${failure}. Last result: ${lastResult}`, { cause: error });
+    }
+    throw error;
+  }
+}
+
+/**
  * Poll until the just-launched instance serves the expected vault path, returning
  * the resolved path. Socket-gated: never issues a CLI command before the instance
  * is listening on its socket, so a probe cannot race a second `open -n` launch.
@@ -376,53 +421,26 @@ export async function waitForInstanceReady(
   deps?: ObsidianExecDependencies,
 ): Promise<string> {
   const expectedPath = path.resolve(target.vaultPath);
-  const timeoutMs = deps?.timeoutMs;
-  const intervalMs = deps?.intervalMs;
-  let lastError = "";
-
-  try {
-    return await waitForValue(
-      async ({ remainingMs }) => {
-        if (!(await cliSocketExists(target, deps))) {
-          lastError = "waiting for the obsidian-cli socket to appear";
-          return false;
-        }
-        try {
-          const { stdout } = await execObsidian(
-            target,
-            [`vault=${target.vaultName}`, "vault", "info=path"],
-            deps,
-            {
-              recoverable: false,
-              timeout: Number.isFinite(remainingMs) ? remainingMs : undefined,
-            },
-          );
-          const actualPath = path.resolve(stdout.trim());
-          if (actualPath === expectedPath) return actualPath;
-          lastError = `resolved ${actualPath}, expected ${expectedPath}`;
-          return false;
-        } catch (error) {
-          lastError = commandErrorMessage(error);
-          return false;
-        }
-      },
-      {
-        intervalMs,
-        signal: deps?.signal,
-        message: `Obsidian instance readiness for ${target.vaultName}`,
-        now: resolveNow(deps),
-        sleep: resolveSleep(deps),
-        timeoutMs,
-      },
-    );
-  } catch (error) {
-    if (error instanceof WaitForTimeoutError) {
-      throw new Error(
-        `Obsidian instance did not become ready for ${target.vaultName}. Last error: ${lastError}`,
+  const { actualPath } = await pollInstance(
+    async (timeout) => {
+      if (!(await cliSocketExists(target, deps))) {
+        return "waiting for the obsidian-cli socket to appear";
+      }
+      const { stdout } = await execObsidian(
+        target,
+        [`vault=${target.vaultName}`, "vault", "info=path"],
+        deps,
+        { recoverable: false, timeout },
       );
-    }
-    throw error;
-  }
+      const actualPath = path.resolve(stdout.trim());
+      return actualPath === expectedPath
+        ? { actualPath }
+        : `resolved ${actualPath}, expected ${expectedPath}`;
+    },
+    `Obsidian instance did not become ready for ${target.vaultName}`,
+    deps,
+  );
+  return actualPath;
 }
 
 /**
@@ -473,44 +491,21 @@ async function waitForRenderer(
   failure: string,
   deps?: ObsidianExecDependencies,
 ): Promise<void> {
-  const timeoutMs = deps?.timeoutMs;
-  // A renderer reload takes a few hundred ms, so poll finer than launch readiness.
-  const intervalMs = deps?.intervalMs ?? 100;
   const probeArgs = [`vault=${target.vaultName}`, "eval", `code=${condition}`];
-  let lastOutput = "";
-
-  try {
-    await waitForValue(
-      async ({ remainingMs }) => {
-        try {
-          const { stdout } = await execObsidian(target, probeArgs, deps, {
-            recoverable: false,
-            timeout: Number.isFinite(remainingMs) ? remainingMs : undefined,
-          });
-          // Suffix match: tolerate a CLI that echoes the expression before the result.
-          if (stdout.trim().endsWith("=> true")) return true;
-          lastOutput = stdout.trim();
-          return false;
-        } catch (error) {
-          lastOutput = commandErrorMessage(error);
-          return false;
-        }
-      },
-      {
-        intervalMs,
-        signal: deps?.signal,
-        message: `${failure} in ${target.vaultName}`,
-        now: resolveNow(deps),
-        sleep: resolveSleep(deps),
-        timeoutMs,
-      },
-    );
-  } catch (error) {
-    if (error instanceof WaitForTimeoutError) {
-      throw new Error(`${failure} in ${target.vaultName}. Last probe: ${lastOutput}`);
-    }
-    throw error;
-  }
+  await pollInstance(
+    async (timeout) => {
+      const { stdout } = await execObsidian(target, probeArgs, deps, {
+        recoverable: false,
+        timeout,
+      });
+      // Suffix match: tolerate a CLI that echoes the expression before the result.
+      return stdout.trim().endsWith("=> true") ? {} : stdout.trim();
+    },
+    `${failure} in ${target.vaultName}`,
+    deps,
+    // A renderer reload takes a few hundred ms, so poll finer than launch readiness.
+    { intervalMs: deps?.intervalMs ?? 100 },
+  );
 }
 
 /**
@@ -528,10 +523,7 @@ export async function trustVaultAndVerifyPlugin(
   deps?: ObsidianExecDependencies,
 ): Promise<boolean> {
   const now = resolveNow(deps);
-  const sleep = resolveSleep(deps);
-  const timeoutMs = deps?.timeoutMs;
-  const intervalMs = deps?.intervalMs;
-  const deadline = now() + (timeoutMs ?? Infinity);
+  const deadline = now() + (deps?.timeoutMs ?? Infinity);
   const remainingBudget = () => Math.max(0, deadline - now());
 
   const restrictSentAt = Date.now();
@@ -555,37 +547,14 @@ export async function trustVaultAndVerifyPlugin(
       ? [`vault=${target.vaultName}`, "eval", `code=${readyProbe.code}`]
       : [`vault=${target.vaultName}`, ...readyProbe.args];
 
-  let lastError = "";
-  try {
-    return await waitForValue(
-      async ({ remainingMs }) => {
-        try {
-          const { stdout } = await execObsidian(target, probeArgs, deps, {
-            timeout: Number.isFinite(remainingMs) ? remainingMs : undefined,
-          });
-          if (stdout.includes(readyProbe.match)) return true;
-          lastError = stdout.trim();
-          return false;
-        } catch (error) {
-          lastError = commandErrorMessage(error);
-          return false;
-        }
-      },
-      {
-        intervalMs,
-        signal: deps?.signal,
-        message: `plugin availability in ${target.vaultName}`,
-        now,
-        sleep,
-        timeoutMs: remainingBudget(),
-      },
-    );
-  } catch (error) {
-    if (error instanceof WaitForTimeoutError) {
-      throw new Error(
-        `Plugin did not become available in ${target.vaultName}. Last error: ${lastError}`,
-      );
-    }
-    throw error;
-  }
+  await pollInstance(
+    async (timeout) => {
+      const { stdout } = await execObsidian(target, probeArgs, deps, { timeout });
+      return stdout.includes(readyProbe.match) ? {} : stdout.trim();
+    },
+    `Plugin did not become available in ${target.vaultName}`,
+    deps,
+    { timeoutMs: remainingBudget() },
+  );
+  return true;
 }

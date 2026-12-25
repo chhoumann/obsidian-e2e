@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { parseNumber } from "../runner/args";
 import os from "node:os";
 import process from "node:process";
 
@@ -56,9 +57,7 @@ export function parseCaptureArgs(argv: readonly string[], spec: Spec): CaptureAr
       if (value === undefined) throw new Error(`${arg} requires a value.`);
       i += 1;
       if (spec.numbers?.includes(name)) {
-        const number = Number(value);
-        if (!Number.isFinite(number)) throw new Error(`${arg} expects a number, got ${value}`);
-        flags[name] = number;
+        flags[name] = parseNumber(arg, value);
       } else {
         flags[name] = value;
       }

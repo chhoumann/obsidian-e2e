@@ -246,6 +246,16 @@ Install Obsidian, `xvfb` and `xauth` on a Linux runner, set `OBSIDIAN_CLI`, and 
 
 Upload `.obsidian-e2e-artifacts/` when the job fails.
 
+### Time limits
+
+obsidian-e2e has no built-in limits. `start` and `run` wait until your plugin is ready and print what they are waiting for every 5 seconds. To fail instead, pass a limit in milliseconds. When it runs out, the command says what was not ready, stops the instance and exits with an error:
+
+```bash
+npx obsidian-e2e start --timeout 60000 --print-env
+```
+
+In tests, Vitest's `testTimeout` and `hookTimeout` are the only limits by default. If you turn those off with `0`, pass `timeoutMs` to the calls that need a limit.
+
 Obsidian has no headless mode on macOS. Its window appears and takes focus, so `start`, `run` and `capture launch` refuse to open one when they detect CI or a coding agent. If you want the window, pass `--allow-gui` or set `OBSIDIAN_E2E_ALLOW_GUI=1`. To refuse in every shell, pass `--headless-only` or set `OBSIDIAN_E2E_HEADLESS_ONLY=1`.
 
 ## Capture screenshots and recordings

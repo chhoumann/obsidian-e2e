@@ -4,6 +4,7 @@ import process from "node:process";
 
 import { WaitForTimeoutError, errorHasCode, isRecord } from "../core/errors";
 import { executeCommand } from "../core/transport";
+import { AUTH_FILE } from "../core/launch-command";
 import { sleep, waitForValue } from "../core/wait";
 import { pathExists } from "./fs-utils";
 import { assertSecureDirIfPresent } from "./security";
@@ -49,11 +50,16 @@ export function commandMatchesInstance(command: string, instancePath: string): b
   const stripped = stripPrivatePrefix(instancePath);
   const variants = new Set([instancePath, stripped, stripped.replace(/^\//, "/private/")]);
   // Seed only on the Obsidian `--user-data-dir=` flag whose value is THIS
-  // instance's profile dir (with a trailing separator). Scoping to the flag, not
+  // instance's profile dir (with a trailing separator), or the Xvfb `-auth` flag
+  // for one whose xvfb-run is gone. Scoping to the flag, not
   // a bare substring, means an unrelated process that merely mentions the path -
   // a log tail, an editor, a grep - is never pulled into the kill set. The
   // trailing slash stops a sibling whose id shares this one as a leading string.
-  return [...variants].some((variant) => command.includes(`--user-data-dir=${variant}/`));
+  return [...variants].some(
+    (variant) =>
+      command.includes(`--user-data-dir=${variant}/`) ||
+      command.includes(` -auth ${variant}/${AUTH_FILE}`),
+  );
 }
 
 export function parsePsOutput(stdout: string): ProcessInfo[] {
@@ -205,14 +211,41 @@ export async function stopInstance(
 
   assertSafeInstancePath(instancePath, profileRoot);
 
-  const processes = parsePsOutput(await runPs());
-  const pids = collectInstancePids(processes, instancePath, { selfPid });
+  const scan = async () =>
+    collectInstancePids(parsePsOutput(await runPs()), instancePath, { selfPid });
+  const pids = await scan();
 
   if (dryRun) {
     return { instancePath, pids, terminated: [], killed: [], removed: false };
   }
 
-  options.signal?.throwIfAborted();
+  const terminated: number[] = [];
+  const killed: number[] = [];
+  // An instance stopped while starting can spawn a process after the scan,
+  // which would recreate the profile. Remove it once a scan finds nothing new.
+  for (let found = pids; found.length > 0;) {
+    const stopped = await stopPids(found, instancePath, { ...options, graceMs, kill, pollMs });
+    terminated.push(...stopped.terminated);
+    killed.push(...stopped.killed);
+    found = (await scan()).filter((pid) => !pids.includes(pid));
+    pids.push(...found);
+  }
+  await removeDir(instancePath);
+
+  return { instancePath, pids, terminated, killed, removed: true };
+}
+
+async function stopPids(
+  pids: readonly number[],
+  instancePath: string,
+  {
+    graceMs,
+    kill,
+    pollMs,
+    signal,
+  }: Required<Pick<StopOptions, "graceMs" | "kill" | "pollMs">> & Pick<StopOptions, "signal">,
+): Promise<Pick<StopResult, "killed" | "terminated">> {
+  signal?.throwIfAborted();
   const terminated = signalPids(pids, "SIGTERM", kill);
 
   // Recheck liveness at least once after SIGTERM before escalating: `waitForValue`
@@ -233,7 +266,7 @@ export async function stopInstance(
           message: `processes for ${instancePath} to exit`,
           now: monotonicNow,
           sleep,
-          signal: options.signal,
+          signal,
           timeoutMs: graceMs,
         },
       );
@@ -243,20 +276,19 @@ export async function stopInstance(
       }
     }
   }
-  options.signal?.throwIfAborted();
+  signal?.throwIfAborted();
   const killed = survivors.length > 0 ? signalPids(survivors, "SIGKILL", kill) : [];
 
   if (killed.length) {
     await waitForValue(() => killed.every((pid) => !pidAlive(pid, kill)), {
       catchErrors: false,
       intervalMs: pollMs,
-      signal: options.signal,
+      signal,
       message: `killed processes for ${instancePath} to exit`,
     });
   }
-  await removeDir(instancePath);
 
-  return { instancePath, pids, terminated, killed, removed: true };
+  return { terminated, killed };
 }
 
 // Reads the vault paths an instance registered in its private obsidian.json.

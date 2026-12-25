@@ -137,7 +137,7 @@ describe("capture launch", () => {
     expect(command.args.slice(0, 5)).toEqual([
       "-a",
       "-f",
-      "Xauthority",
+      path.join(profile.home, "Xauthority"),
       "-s",
       "-screen 0 3840x3200x24",
     ]);
