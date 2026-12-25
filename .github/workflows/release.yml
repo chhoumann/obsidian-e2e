@@ -11,6 +11,7 @@ concurrency:
 
 jobs:
   changesets:
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -49,6 +50,7 @@ jobs:
     if: needs.changesets.outputs.hasChangesets == 'false'
     needs:
       - changesets
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -73,11 +75,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Install ffmpeg
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
-
       - name: Validate release
-        run: pnpm run release:check
+        run: |
+          pnpm exec vp check
+          bash .github/scripts/test.sh
+          pnpm exec vp pack
 
       - name: Stage on npm
         run: |
