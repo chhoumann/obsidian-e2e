@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -11,6 +11,12 @@ import type { SharedVaultLockOptions } from "./types";
 const DEFAULT_HEARTBEAT_MS = 2_000;
 const DEFAULT_LOCK_ROOT = path.join(os.tmpdir(), "obsidian-e2e-locks");
 const LOCK_METADATA_FILE = "lock.json";
+/**
+ * When a lock directory without metadata counts as abandoned. Its creator is
+ * only two local file operations from publishing, unless it was killed there.
+ * Releases before 0.19 wait this long too, and publish without checking.
+ */
+const UNPUBLISHED_STALE_MS = 15_000;
 const APP_LOCK_KEY = "__obsidianE2ELock";
 const heldLocks = new Map<string, HeldVaultRunLock>();
 const pendingAcquisitions = new Map<string, Promise<HeldVaultRunLock>>();
@@ -122,11 +128,10 @@ async function acquireLockDir(
 ): Promise<HeldVaultRunLock> {
   const ownerId = randomUUID();
   const metadataPath = path.join(lockDir, LOCK_METADATA_FILE);
-  const now = Date.now();
   const metadata: VaultRunLockMetadata = {
-    acquiredAt: now,
+    acquiredAt: 0,
     cwd: process.cwd(),
-    heartbeatAt: now,
+    heartbeatAt: 0,
     hostname: os.hostname(),
     ownerId,
     pid: process.pid,
@@ -143,13 +148,10 @@ async function acquireLockDir(
     signal?.throwIfAborted();
     try {
       await mkdir(lockDir);
-      try {
-        await writeMetadataAtomic(metadataPath, metadata);
-      } catch (writeError) {
-        await rm(lockDir, { force: true, recursive: true }).catch(() => {});
-        throw writeError;
+      if (await publishMetadata(metadataPath, metadata)) {
+        break;
       }
-      break;
+      continue;
     } catch (error) {
       if (!isAlreadyExistsError(error)) {
         throw error;
@@ -172,8 +174,11 @@ async function acquireLockDir(
           throw new Error(formatBusyLockMessage(vaultPath, currentLock));
         }
       } else {
-        const reclaimed = await reclaimStaleLockDir(lockDir, currentLock.metadata, staleMs);
-        if (reclaimed) {
+        if (!currentLock.metadata.ownerId) {
+          if (await publishMetadata(metadataPath, metadata)) {
+            break;
+          }
+        } else if (await reclaimStaleLockDir(lockDir, currentLock.metadata)) {
           continue;
         }
         if (onBusy === "fail") {
@@ -412,49 +417,33 @@ async function refreshHeartbeat(heldLock: HeldVaultRunLock): Promise<void> {
 }
 
 /**
- * Reclaim a stale lock directory via atomic rename before removal. Only one
- * contender can win the rename; losers see ENOENT and retry mkdir without ever
- * deleting the winner's fresh lock. If a live holder replaced or refreshed the
- * lock between inspect and rename, the directory is restored untouched.
+ * Move a stale lock aside. The destination is named after its owner and kept,
+ * so each lock can be moved only once: a slower contender's rename fails
+ * instead of taking the lock that replaced it. Returns whether to retry now.
  */
-async function reclaimStaleLockDir(
-  lockDir: string,
-  expectedStale: VaultRunLockMetadata,
-  staleMs: number,
-): Promise<boolean> {
-  const reclaimDir = path.join(
-    path.dirname(lockDir),
-    `.stale-${path.basename(lockDir)}-${process.pid}-${randomUUID()}`,
-  );
+async function reclaimStaleLockDir(lockDir: string, stale: VaultRunLockMetadata): Promise<boolean> {
+  // The holder may have released normally and exited while it was being judged.
+  // If its lock is still here now that it is gone, it will never be released.
+  if ((await readLockState(lockDir))?.ownerId !== stale.ownerId) {
+    return true;
+  }
 
+  const owner = createHash("sha256").update(stale.ownerId).digest("hex");
   try {
-    await rename(lockDir, reclaimDir);
+    await rename(
+      lockDir,
+      path.join(path.dirname(lockDir), `.stale-${path.basename(lockDir)}-${owner}`),
+    );
+    return true;
   } catch (error) {
     if (errorHasCode(error, "ENOENT")) {
       return true;
     }
-
+    if (errorHasCode(error, "ENOTEMPTY") || errorHasCode(error, "EEXIST")) {
+      return false;
+    }
     throw error;
   }
-
-  const actual = await readLockState(reclaimDir);
-  const stillStale =
-    actual === null || (actual.ownerId === expectedStale.ownerId && isLockStale(actual, staleMs));
-
-  if (stillStale) {
-    await rm(reclaimDir, { force: true, recursive: true });
-    return true;
-  }
-
-  try {
-    await rename(reclaimDir, lockDir);
-  } catch (error) {
-    if (errorHasCode(error, "EEXIST") || errorHasCode(error, "ENOTEMPTY")) {
-      await rm(reclaimDir, { force: true, recursive: true }).catch(() => {});
-    }
-  }
-
-  return false;
 }
 
 async function readLockMetadataStrict(lockDir: string): Promise<VaultRunLockMetadata | null> {
@@ -529,6 +518,9 @@ function isAlreadyExistsError(error: unknown): boolean {
 
 function isLockStale(metadata: VaultRunLockMetadata, staleMs: number): boolean {
   const age = Date.now() - metadata.heartbeatAt;
+  if (!metadata.ownerId) {
+    return age > Math.min(staleMs, UNPUBLISHED_STALE_MS);
+  }
   if (
     metadata.hostname === os.hostname() &&
     Number.isSafeInteger(metadata.pid) &&
@@ -543,6 +535,31 @@ function isLockStale(metadata: VaultRunLockMetadata, staleMs: number): boolean {
   }
   // Foreign hosts cannot be probed. Only an explicit lease authorizes takeover.
   return age > staleMs;
+}
+
+/** Take the lock by linking complete metadata into it. Only one contender can. */
+async function publishMetadata(
+  metadataPath: string,
+  metadata: VaultRunLockMetadata,
+): Promise<boolean> {
+  metadata.acquiredAt = metadata.heartbeatAt = Date.now();
+  const tempPath = path.join(
+    path.dirname(metadataPath),
+    `.${LOCK_METADATA_FILE}.${process.pid}.${randomUUID()}.tmp`,
+  );
+
+  try {
+    await writeFile(tempPath, `${JSON.stringify(metadata, null, 2)}\n`, "utf8");
+    await link(tempPath, metadataPath);
+    return true;
+  } catch (error) {
+    if (errorHasCode(error, "EEXIST") || errorHasCode(error, "ENOENT")) {
+      return false;
+    }
+    throw error;
+  } finally {
+    await rm(tempPath, { force: true });
+  }
 }
 
 async function writeMetadataAtomic(
