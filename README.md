@@ -254,7 +254,7 @@ obsidian-e2e has no built-in limits. `start` and `run` wait until your plugin is
 npx obsidian-e2e start --timeout 60000 --print-env
 ```
 
-In tests, commands and waits end when Vitest's `testTimeout` or `hookTimeout` fails the test. If you turn those off with `0`, pass `timeoutMs` to the calls that need a limit.
+In tests, Vitest's `testTimeout` and `hookTimeout` are the only limits by default. If you turn those off with `0`, pass `timeoutMs` to the calls that need a limit.
 
 Obsidian has no headless mode on macOS. Its window appears and takes focus, so `start`, `run` and `capture launch` refuse to open one when they detect CI or a coding agent. If you want the window, pass `--allow-gui` or set `OBSIDIAN_E2E_ALLOW_GUI=1`. To refuse in every shell, pass `--headless-only` or set `OBSIDIAN_E2E_HEADLESS_ONLY=1`.
 
