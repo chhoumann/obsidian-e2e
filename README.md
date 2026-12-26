@@ -256,7 +256,7 @@ npx obsidian-e2e start --timeout 60000 --print-env
 
 In tests, Vitest's `testTimeout` and `hookTimeout` are the only limits by default. If you turn those off with `0`, pass `timeoutMs` to the calls that need a limit.
 
-**Upgrading to 0.19.0:** by default, earlier versions stopped a command after 30 seconds and `waitFor` after 5. Those limits are gone, so with `testTimeout: 0` a stuck step now hangs. Set a limit in Vitest or pass `timeoutMs`, and in CI pass `--timeout` to `start`.
+**Upgrading to 0.19.0:** by default, earlier versions stopped a command after 30 seconds and `waitFor` after 5. Those limits are gone, so with `testTimeout: 0` a stuck step now hangs. Set a limit in Vitest or pass `timeoutMs`, and in CI pass `--timeout` to `start`. The hooks of `createPluginHarness` used to get 90 seconds and now follow Vitest's `hookTimeout`, which is 10 seconds by default. If your setup or teardown is slower, raise `hookTimeout` or pass `setupTimeoutMs` and `teardownTimeoutMs`.
 
 Obsidian has no headless mode on macOS. Its window appears and takes focus, so `start`, `run` and `capture launch` refuse to open one when they detect CI or a coding agent. If you want the window, pass `--allow-gui` or set `OBSIDIAN_E2E_ALLOW_GUI=1`. To refuse in every shell, pass `--headless-only` or set `OBSIDIAN_E2E_HEADLESS_ONLY=1`.
 
