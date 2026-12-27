@@ -83,6 +83,13 @@ function makeSpawn(
   };
 }
 
+/** Obsidian answers, but does not serve this vault yet, so `run` still brings it up. */
+const answeringExec: CliDependencies["exec"] = {
+  platform: "linux",
+  socketExists: async () => true,
+  execFile: async () => ({ stdout: "Vault not found.\n", stderr: "" }),
+};
+
 /** Config loader that ignores the path and returns a resolved config for `raw`. */
 function configLoader(raw: Record<string, unknown>): CliDependencies["loadRunnerConfig"] {
   return async () => resolveRunnerConfig(raw);
@@ -134,6 +141,7 @@ describe("runObsidianE2ECli routing", () => {
       },
       ensureObsidianInstance: stubEnsure,
       reapOrphanedInstances: async () => ({ scanned: 0, reaped: [] }),
+      exec: answeringExec,
       spawn: makeSpawn({ code: 0, signal: null }),
     });
     expect(seen).toEqual(["/custom/obsidian-e2e.config.mjs"]);
@@ -154,6 +162,7 @@ describe("run command forwarding", () => {
         loadRunnerConfig: configLoader({ pluginId: "quickadd", defaultCommand }),
         ensureObsidianInstance: stubEnsure,
         reapOrphanedInstances: async () => ({ scanned: 0, reaped: [] }),
+        exec: answeringExec,
         spawn: makeSpawn({ code: 0, signal: null }, (_file, args) => {
           // Drop the leading `vault=<name>` selector; keep the forwarded command.
           captured = args.slice(1);
@@ -197,6 +206,7 @@ describe("run command forwarding", () => {
           return stubEnsure(options, config);
         },
         reapOrphanedInstances: async () => ({ scanned: 0, reaped: [] }),
+        exec: answeringExec,
         spawn: makeSpawn({ code: 0, signal: null }),
       },
     );
@@ -210,6 +220,7 @@ describe("run against a warm instance", () => {
     argv: string[],
     evalReplies: string[] = [],
     plant?: (profileRoot: string, worktree: string) => Promise<void>,
+    endsWithCommand = false,
   ) {
     const worktree = await createTempDir(tempDirectories, "cli-run-warm-");
     const profileRoot = await createTempDir(tempDirectories, "cli-profile-");
@@ -218,6 +229,7 @@ describe("run against a warm instance", () => {
     let ensured = 0;
     let guarded = 0;
     let forwarded: string[] = [];
+    let listening = true;
     const code = await runObsidianE2ECli(
       ["run", "--worktree", worktree, "--profile-root", profileRoot, ...argv],
       {
@@ -235,7 +247,7 @@ describe("run against a warm instance", () => {
         reapOrphanedInstances: async () => ({ scanned: 0, reaped: [] }),
         // The live socket answers `vault info=path` with this worktree's vault.
         exec: {
-          socketExists: async () => true,
+          socketExists: async () => listening,
           sleep: async () => {},
           execFile: async (_file, args) => {
             cliCalls.push([...args]);
@@ -247,6 +259,7 @@ describe("run against a warm instance", () => {
         },
         spawn: makeSpawn({ code: 0, signal: null }, (_file, args) => {
           forwarded = args.slice(1);
+          listening = !endsWithCommand;
         }),
       },
     );
@@ -258,7 +271,7 @@ describe("run against a warm instance", () => {
     expect(result.code).toBe(0);
     expect(result.ensured).toBe(0);
     expect(result.guarded).toBe(1);
-    expect(result.cliCalls.map((args) => args.slice(1))).toEqual([["vault", "info=path"]]);
+    expect(result.cliCalls.map((args) => args.slice(1))).toEqual([["vault", "info=path"], []]);
     expect(result.forwarded).toEqual(["eval", "code=1"]);
   });
 
@@ -282,6 +295,10 @@ describe("run against a warm instance", () => {
     const probes = result.cliCalls.filter((args) => args[1] === "eval");
     expect(probes).toHaveLength(3);
     expect(probes[0]?.[2]).toBe("code=app.isMobile === true && app.workspace.layoutReady");
+  });
+
+  test("restart may end Obsidian", async () => {
+    expect((await runWarm(["restart"], [], undefined, true)).code).toBe(0);
   });
 
   test("--reload redeploys through the full bring-up first", async () => {
@@ -516,7 +533,7 @@ test.each(["run", "start"])(
         cwd,
         stdout: () => {},
         env: { OBSIDIAN_APP: "fallback", OBSIDIAN_CLI: "client" },
-        exec: { platform: "linux", socketExists: async () => false },
+        exec: answeringExec,
         ensureObsidianInstance: (options, config) => {
           seen.push(options);
           return stubEnsure(options, config);

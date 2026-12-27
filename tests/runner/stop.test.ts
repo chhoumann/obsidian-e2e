@@ -171,8 +171,8 @@ describe("stopInstance", () => {
   it("stops a process that started after the scan before removing the profile", async () => {
     const instancePath = "/tmp/quickadd-obsidian-e2e/quickadd-foo-0123456789ab";
     const scans = [
-      `  100     1 xvfb-run obsidian --user-data-dir=${instancePath}/home`,
-      `  101     1 Xvfb :99 -screen 0 1x1x24 -auth ${instancePath}/Xauthority`,
+      `  100     1 /bin/sh -c sh obsidian --user-data-dir=${instancePath}/home`,
+      `  101     1 Xvfb -displayfd 3 -auth ${instancePath}/Xauthority -screen 0 1x1x24`,
     ];
     const events: string[] = [];
     const alive = new Set([100, 101]);

@@ -19,6 +19,7 @@ import {
 import { executeCommand } from "../core/transport";
 import type { CommandTransport } from "../core/types";
 import { waitForValue } from "../core/wait";
+import { startXvfb } from "../core/xvfb";
 import { privateHomeEnv } from "../env/resolve-env";
 import { withLinkHandler, writeLinkHandler } from "./link-handler";
 import { ENFORCED_APP_CONFIG } from "./provision";
@@ -28,6 +29,11 @@ import type { ReadyProbe } from "./types";
 const CLI_SOCKET_FILE = ".obsidian-cli.sock";
 // sockaddr_un.sun_path holds 108 bytes, including the terminating NUL.
 const MAX_LINUX_SOCKET_PATH_BYTES = 107;
+// Ends the display with the app. The trap keeps the shell waiting for the app's
+// exit when both get the same signal.
+const END_DISPLAY_WITH_APP =
+  'trap : HUP INT TERM; xvfb=$1; shift; "$@"; status=$?; ' +
+  'echo "Obsidian exited with code $status" >&2; kill "$xvfb"; exit "$status"';
 
 /** The caller's limit ran out before the instance was ready. */
 export class InstanceTimeoutError extends Error {
@@ -57,7 +63,7 @@ export type ExecFileFn = (
 export type SpawnDetachedFn = (
   file: string,
   args: readonly string[],
-  options: { env: NodeJS.ProcessEnv; cwd?: string; logPath: string },
+  options: { env: NodeJS.ProcessEnv; logPath: string },
 ) => Promise<void>;
 
 export interface ObsidianExecDependencies {
@@ -117,13 +123,12 @@ const defaultExecFile: ExecFileFn = async (file, args, options = {}) => {
   return { stdout: result.stdout, stderr: result.stderr };
 };
 
-const defaultSpawnDetached: SpawnDetachedFn = async (file, args, { env, cwd, logPath }) => {
+const defaultSpawnDetached: SpawnDetachedFn = async (file, args, { env, logPath }) => {
   const log = await fs.open(logPath, "a", 0o600);
   try {
     const child = spawn(file, [...args], {
       detached: true,
       env,
-      cwd,
       stdio: ["ignore", log.fd, log.fd],
     });
     await new Promise<void>((resolve, reject) => {
@@ -283,11 +288,12 @@ export async function cliSocketExists(
  * Launch a fresh detached, backgrounded Obsidian bound to the isolated HOME.
  * Re-validates the profile tree first (parent-first) so any future relaunch path
  * that skips the normal preflight still cannot bypass the temp-squat guard.
+ * If it started a private display, the returned signal aborts when that ends.
  */
 export async function launchObsidianInstance(
   target: LaunchTarget,
   deps?: ObsidianExecDependencies,
-): Promise<void> {
+): Promise<AbortSignal | undefined> {
   deps?.signal?.throwIfAborted();
   const secureOptions = deps && "currentUid" in deps ? { currentUid: deps.currentUid } : {};
   await ensureSecureDir(target.profileRoot, secureOptions);
@@ -326,15 +332,28 @@ export async function launchObsidianInstance(
           target.instancePath,
         ),
       },
-      { platform, authDir: target.instancePath },
+      { platform, dir: target.instancePath },
     );
     deps?.signal?.throwIfAborted();
-    await (deps?.spawnDetached ?? defaultSpawnDetached)(command.file, command.args, {
-      env: command.env,
-      cwd: command.cwd,
-      logPath: path.join(target.instancePath, "obsidian.log"),
-    });
-    return;
+    const spawnDetached = deps?.spawnDetached ?? defaultSpawnDetached;
+    const logPath = path.join(target.instancePath, "obsidian.log");
+    if (!command.xvfb) {
+      await spawnDetached(command.file, command.args, { env: command.env, logPath });
+      return undefined;
+    }
+    const display = await startXvfb(command.xvfb, command.env, deps?.signal);
+    try {
+      deps?.signal?.throwIfAborted();
+      await spawnDetached(
+        "/bin/sh",
+        ["-c", END_DISPLAY_WITH_APP, "sh", String(display.pid), command.file, ...command.args],
+        { env: { ...command.env, ...display.env }, logPath },
+      );
+    } catch (error) {
+      display.stop();
+      throw error;
+    }
+    return display.lost;
   }
 
   assertGuiLaunchAllowed(platform, deps?.env ?? process.env, target);
@@ -352,6 +371,7 @@ export async function launchObsidianInstance(
     ],
     { env: obsidianEnv(target, deps), signal: deps?.signal, timeout: deps?.timeoutMs },
   );
+  return undefined;
 }
 
 /**
@@ -374,6 +394,23 @@ export async function isInstanceReady(
     return path.resolve(stdout.trim()) === path.resolve(target.vaultPath);
   } catch {
     deps?.signal?.throwIfAborted();
+    return false;
+  }
+}
+
+/**
+ * Whether Obsidian still answers. The CLI alone does not tell: it prints what it
+ * gets until the connection ends and exits with 0, even if that was nothing. For a
+ * vault that cannot exist, the main process answers without asking a renderer.
+ */
+export async function isObsidianAnswering(
+  target: ObsidianExecTarget,
+  deps?: ObsidianExecDependencies,
+): Promise<boolean> {
+  if (!(await cliSocketExists(target, deps))) return false;
+  try {
+    return (await execObsidian(target, ["vault=/"], deps)).stdout !== "";
+  } catch {
     return false;
   }
 }

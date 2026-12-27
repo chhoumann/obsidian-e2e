@@ -4,8 +4,8 @@ import process from "node:process";
 
 import { WaitForTimeoutError, errorHasCode, isRecord } from "../core/errors";
 import { executeCommand } from "../core/transport";
-import { AUTH_FILE } from "../core/launch-command";
 import { sleep, waitForValue } from "../core/wait";
+import { AUTH_FILE } from "../core/xvfb";
 import { pathExists } from "./fs-utils";
 import { assertSecureDirIfPresent } from "./security";
 import type {
@@ -51,7 +51,7 @@ export function commandMatchesInstance(command: string, instancePath: string): b
   const variants = new Set([instancePath, stripped, stripped.replace(/^\//, "/private/")]);
   // Seed only on the Obsidian `--user-data-dir=` flag whose value is THIS
   // instance's profile dir (with a trailing separator), or the Xvfb `-auth` flag
-  // for one whose xvfb-run is gone. Scoping to the flag, not
+  // for its private display. Scoping to the flag, not
   // a bare substring, means an unrelated process that merely mentions the path -
   // a log tail, an editor, a grep - is never pulled into the kill set. The
   // trailing slash stops a sibling whose id shares this one as a leading string.

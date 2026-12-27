@@ -34,7 +34,7 @@ bun add -d obsidian-e2e
 
 You need Node 22.12 or newer, Vitest 5 (add `vitest` to the same command if your plugin doesn't have it), and the Obsidian desktop app with its CLI client:
 
-- **Linux:** install Obsidian from the `.deb` or the tarball. Flatpak and Snap installs do not work. The CLI client is `obsidian-cli`, next to the executable. Hosts without a display also need `xvfb` and `xauth`.
+- **Linux:** install Obsidian from the `.deb` or the tarball. Flatpak and Snap installs do not work. The CLI client is `obsidian-cli`, next to the executable. Hosts without a display also need `Xvfb` on `PATH` (the `xvfb` package on Debian and Ubuntu).
 - **macOS:** in Obsidian, open **Settings > General > Advanced**, turn on "Command line interface", then use "Set up CLI to work in the terminal".
 
 Windows is untested.
@@ -53,7 +53,7 @@ documented there.
    styles.css, and any existing Vitest setup. Pick one command or view that
    shows the plugin's main behavior.
 2. Check for Node 22.12+, the Obsidian desktop app and its CLI client. On
-   Linux also check for xvfb and xauth. If something is missing, tell me what
+   Linux also check for xvfb. If something is missing, tell me what
    to install and stop.
 3. Install obsidian-e2e and vitest 5 as dev dependencies. If the repo is on
    an older Vitest, ask me before upgrading it.
@@ -244,7 +244,7 @@ With `captureOnFailure: true`, each failed test writes a folder under `.obsidian
 
 ## Run in CI
 
-Install Obsidian, `xvfb` and `xauth` on a Linux runner, set `OBSIDIAN_CLI`, and run the same `scripts/e2e.sh`. When `$DISPLAY` is unset, the runner starts Obsidian on a private Xvfb display. If Obsidian is outside `/opt/Obsidian`, set `OBSIDIAN_APP` to the executable, and keep `resources/` next to it.
+Install Obsidian and `xvfb` on a Linux runner, set `OBSIDIAN_CLI`, and run the same `scripts/e2e.sh`. When `$DISPLAY` is unset, the runner starts Obsidian on a private Xvfb display. If Obsidian is outside `/opt/Obsidian`, set `OBSIDIAN_APP` to the executable, and keep `resources/` next to it.
 
 Upload `.obsidian-e2e-artifacts/` when the job fails.
 

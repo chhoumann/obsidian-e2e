@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -13,6 +13,8 @@ import {
   isolatedProfileArgs,
   withXvfb,
 } from "../core/launch-command";
+import { commandErrorMessage } from "../core/errors";
+import { type PrivateDisplay, startXvfb } from "../core/xvfb";
 import { privateHomeEnv } from "../env/resolve-env";
 import { toShellExports, writeJson } from "../runner/fs-utils";
 import { withLinkHandler, writeLinkHandler } from "../runner/link-handler";
@@ -35,11 +37,11 @@ export interface CaptureLaunchOptions extends GuiLaunchOptions {
   root?: string;
   cdpPort?: number;
   scale?: number;
-  /** Xvfb screen spec `WxHxDepth`, only used when Xvfb wraps the app. */
+  /** Xvfb screen spec `WxHxDepth`, only used on a private Xvfb display. */
   screen?: string;
   /** Obsidian executable (not the CLI). Defaults per platform. */
   obsidianApp?: string;
-  /** Wrap in `xvfb-run`. Defaults to Linux without `$DISPLAY`. */
+  /** Run on a private Xvfb display. Defaults to Linux without `$DISPLAY`. */
   xvfb?: boolean;
   /** Appended verbatim to the Obsidian argv. */
   extraArgs?: string[];
@@ -166,7 +168,7 @@ export function captureLaunchCommand(
         platform,
         xvfb: options.xvfb,
         screen: options.screen,
-        authDir: profile.home,
+        dir: profile.home,
       },
     ),
   };
@@ -192,16 +194,12 @@ export async function runCaptureInstance(
   log: (line: string) => void = (line) => process.stderr.write(`${line}\n`),
 ): Promise<number> {
   assertGuiLaunchAllowed(command.platform ?? process.platform, command.env, command);
-  // Own process group: xvfb-run -> Xvfb + Obsidian (+ helpers). Signalling only
-  // the wrapper orphaned Obsidian and Xvfb (still holding the CDP port).
+  // Own process group, to signal Obsidian together with its helpers.
   const group = process.platform !== "win32";
-  const child = spawn(command.file, command.args, {
-    env: command.env,
-    cwd: command.cwd,
-    stdio: "inherit",
-    detached: group,
-  });
+  let child: ChildProcess | undefined;
+  let display: PrivateDisplay | undefined;
   const signalTree = (signal: NodeJS.Signals) => {
+    if (!child) return;
     try {
       if (group && child.pid !== undefined) process.kill(-child.pid, signal);
       else child.kill(signal);
@@ -210,9 +208,11 @@ export async function runCaptureInstance(
     }
   };
   let received: NodeJS.Signals | undefined;
+  const stopped = new AbortController();
   const forward = (signal: NodeJS.Signals) => () => {
     const repeated = received !== undefined;
     received ??= signal;
+    stopped.abort();
     signalTree(repeated ? "SIGKILL" : signal);
   };
   const onInt = forward("SIGINT");
@@ -221,19 +221,33 @@ export async function runCaptureInstance(
   process.on("SIGINT", onInt);
   process.on("SIGTERM", onTerm);
   process.on("SIGHUP", onHup);
+  const signalExitCode = (signal: NodeJS.Signals) => 128 + (os.constants.signals[signal] ?? 15);
   try {
-    return await new Promise<number>((resolve) => {
-      child.on("error", (error) => {
+    if (command.xvfb) display = await startXvfb(command.xvfb, command.env, stopped.signal);
+    stopped.signal.throwIfAborted();
+    const app = (child = spawn(command.file, command.args, {
+      env: { ...command.env, ...display?.env },
+      stdio: "inherit",
+      detached: group,
+    }));
+    return await new Promise<number>((resolve, reject) => {
+      app.on("error", (error) => {
         log(`Failed to launch ${command.file}: ${error.message}`);
         resolve(1);
       });
-      child.on("close", (code, signal) => {
+      app.on("close", (code, signal) => {
         const stoppedBy = received ?? signal;
-        resolve(stoppedBy ? 128 + (os.constants.signals[stoppedBy] ?? 15) : (code ?? 1));
+        resolve(stoppedBy ? signalExitCode(stoppedBy) : (code ?? 1));
       });
+      display?.lost.addEventListener("abort", () => reject(display?.lost.reason));
     });
+  } catch (error) {
+    if (received) return signalExitCode(received);
+    log(commandErrorMessage(error));
+    return 1;
   } finally {
-    signalTree("SIGKILL"); // stragglers (Xvfb, Obsidian helpers) once the wrapper is gone
+    signalTree("SIGKILL"); // whatever is left of Obsidian and its helpers
+    display?.stop();
     process.off("SIGINT", onInt);
     process.off("SIGTERM", onTerm);
     process.off("SIGHUP", onHup);

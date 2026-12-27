@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 
-import { afterEach, describe, expect, test } from "vite-plus/test";
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
 
 import { parseCaptureArgs, runCaptureCli } from "../../src/capture/cli";
 import {
@@ -24,7 +24,7 @@ import { buildConcatList, encoderArgs, startRecording } from "../../src/capture/
 import { CdpClient, type CdpSocket } from "../../src/runner/android/cdp";
 import { linuxCliSocket, waylandSocket } from "../helpers/cli-socket";
 import { cleanupTempDirectories, createTempDir } from "../helpers/create-temp-dir";
-import { installXvfbStandIns } from "../helpers/fake-xvfb-run";
+import { installXvfbStandIns } from "../helpers/fake-xvfb";
 
 const tempDirectories: string[] = [];
 afterEach(async () => {
@@ -127,21 +127,13 @@ describe("capture args", () => {
 });
 
 describe("capture launch", () => {
-  test("linux without DISPLAY wraps xvfb-run with CDP, DPR and a private profile", () => {
+  test("linux without DISPLAY gets a private display with CDP, DPR and a private profile", () => {
     const options = { vaultPath: "/v/Demo", platform: "linux" as const, env: {}, scale: 2 };
     const profile = resolveCaptureProfile(options);
     expect(profile.home).toBe("/tmp/obsidian-e2e-capture-9333/home");
     const command = captureLaunchCommand(options, profile);
-    expect(command.file).toBe("xvfb-run");
-    expect(command.cwd).toBe(profile.home);
-    expect(command.args.slice(0, 5)).toEqual([
-      "-a",
-      "-f",
-      path.join(profile.home, "Xauthority"),
-      "-s",
-      "-screen 0 3840x3200x24",
-    ]);
-    expect(command.args).toContain("/opt/Obsidian/obsidian");
+    expect(command.xvfb).toEqual({ dir: profile.home, screen: "3840x3200x24" });
+    expect(command.file).toBe("/opt/Obsidian/obsidian");
     expect(command.args).toContain("--mute-audio");
     expect(command.args).toContain("--remote-debugging-port=9333");
     expect(command.args).toContain("--force-device-scale-factor=2");
@@ -153,32 +145,55 @@ describe("capture launch", () => {
       env: { WAYLAND_DISPLAY: "wayland-0", XDG_SESSION_TYPE: "wayland" },
     };
     const underXvfb = captureLaunchCommand(wayland, resolveCaptureProfile(wayland));
-    expect(underXvfb.file).toBe("xvfb-run");
+    expect(underXvfb.xvfb).toBeDefined();
     expect(underXvfb.env.WAYLAND_DISPLAY).toBeUndefined();
     expect(underXvfb.env.XDG_SESSION_TYPE).toBe("x11");
   });
 
-  test("linux under xvfb-run, a root with spaces starts the app from the caller's cwd", async () => {
+  async function prepareOnStandIns(app?: { exitCode: number }) {
+    const standIns = await installXvfbStandIns(app);
     const dir = await createTempDir(tempDirectories, "capture-xvfb-");
-    const { app, readLaunch } = await installXvfbStandIns(dir);
     const vaultPath = path.join(dir, "vault");
     await fs.mkdir(vaultPath);
     const options = {
       vaultPath,
       root: path.join(dir, "capture root"),
       platform: "linux" as const,
-      obsidianApp: path.relative(process.cwd(), app),
-      env: { PATH: `${dir}${path.delimiter}${process.env.PATH ?? ""}` },
+      obsidianApp: path.relative(process.cwd(), standIns.app),
+      env: { PATH: standIns.path },
     };
     const profile = await prepareCaptureProfile(options);
+    return { ...standIns, profile, command: captureLaunchCommand(options, profile) };
+  }
 
-    expect(await runCaptureInstance(captureLaunchCommand(options, profile), () => {})).toBe(0);
+  test("the private display ends with the app, whose exit code is returned", async () => {
+    const { command, displays, launches, profile } = await prepareOnStandIns({ exitCode: 3 });
+    const logs: string[] = [];
 
-    const launch = await readLaunch();
-    expect(launch.cwd).toBe(await fs.realpath(process.cwd()));
-    expect(launch.xauthority).toBe(path.join(profile.home, "Xauthority"));
-    await expect(fs.access(launch.xauthority)).resolves.toBeUndefined();
-    expect(launch.args).toContain(`--user-data-dir=${profile.userDataPath}`);
+    expect(await runCaptureInstance(command, (line) => logs.push(line))).toBe(3);
+
+    const [launch] = await launches();
+    expect(launch?.display).toBe(":0");
+    expect(launch?.xauthority).toBe(path.join(profile.home, "Xauthority"));
+    expect(launch?.cwd).toBe(await fs.realpath(process.cwd()));
+    expect(launch?.args).toContain(`--user-data-dir=${profile.userDataPath}`);
+    await vi.waitFor(async () => expect(await displays()).toEqual([]));
+    expect(logs).toEqual([]);
+  });
+
+  test("a lost private display ends the app and says so", async () => {
+    const { command, displays, isRunning, launches } = await prepareOnStandIns();
+    const logs: string[] = [];
+    const result = runCaptureInstance(command, (line) => logs.push(line));
+    const launch = await vi.waitUntil(async () => (await launches())[0], { timeout: 5_000 });
+
+    process.kill((await displays())[0]!.pid, "SIGKILL");
+
+    expect(await result).toBe(1);
+    expect(logs).toEqual([
+      expect.stringMatching(/^Lost the private display :0: Xvfb was killed by SIGKILL\. Logs: /),
+    ]);
+    await vi.waitUntil(() => !isRunning(launch.pid), { timeout: 5_000 });
   });
 
   test("linux keeps the capture instance's CLI socket in its private HOME", () => {
@@ -214,9 +229,10 @@ describe("capture launch", () => {
 
   test("an existing DISPLAY or macOS runs the app directly", () => {
     const linux = { vaultPath: "/v/D", platform: "linux" as const, env: { DISPLAY: ":0" } };
-    expect(captureLaunchCommand(linux, resolveCaptureProfile(linux)).file).toBe(
-      "/opt/Obsidian/obsidian",
-    );
+    const direct = captureLaunchCommand(linux, resolveCaptureProfile(linux));
+    expect(direct.file).toBe("/opt/Obsidian/obsidian");
+    expect(direct.env.DISPLAY).toBe(":0");
+    expect(direct.xvfb).toBeUndefined();
     const mac = { vaultPath: "/v/D", platform: "darwin" as const, env: {}, cdpPort: 9444 };
     const command = captureLaunchCommand(mac, resolveCaptureProfile(mac));
     expect(command.file).toBe("/Applications/Obsidian.app/Contents/MacOS/Obsidian");

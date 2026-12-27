@@ -4,6 +4,7 @@ import process from "node:process";
 
 import { deadlineSignal } from "../core/deadline";
 import { commandErrorMessage } from "../core/errors";
+import { DisplayLostError } from "../core/xvfb";
 import { privateHomeEnv } from "../env/resolve-env";
 import {
   parseArgs,
@@ -22,6 +23,7 @@ import { INSTANCE_MARKER_FILE, resolveInstanceOptions, toInstanceShellExports } 
 import {
   InstanceTimeoutError,
   isInstanceReady,
+  isObsidianAnswering,
   type ObsidianExecDependencies,
   waitForMobileEmulation,
 } from "./launch";
@@ -420,9 +422,17 @@ async function runRun(
   }
 
   const code = await spawnObsidian(options, command, deps);
+  const [verb, mode] = command;
+  // The CLI also exits with 0 when Obsidian ends before it answers the command.
+  // `restart` ends it on purpose.
+  if (code === 0 && verb !== "restart" && !(await isObsidianAnswering(options, deps.exec))) {
+    throw new Error(
+      `Lost the Obsidian instance for ${options.vaultName} while it ran "${verb}": ` +
+        `Obsidian or its display ended. Logs: ${options.instancePath}`,
+    );
+  }
   // `dev:mobile on|off` reloads the renderer after replying; hold the exit until
   // the reloaded app is ready so the next command cannot race the reload.
-  const [verb, mode] = command;
   if (code === 0 && verb === "dev:mobile" && (mode === "on" || mode === "off")) {
     await waitForMobileEmulation(options, mode === "on", deps.exec);
   }
@@ -477,13 +487,16 @@ async function bringUpInstance(
       progress: (message) => emit(err, message),
     });
   } catch (error) {
-    if (error instanceof InstanceTimeoutError) {
+    const displayLost = error instanceof DisplayLostError;
+    if (displayLost || error instanceof InstanceTimeoutError) {
       const stopInstance = deps.stopInstance ?? realStopInstance;
       // Exits in under 0.5 s even with a frozen renderer; past the caller's
       // limit, one that ignores SIGTERM must not hold the command open.
       await stopInstance(options.instancePath, {
         graceMs: 3_000,
         profileRoot: options.profileRoot,
+        // The error points to the logs in there.
+        ...(displayLost && { removeDir: async () => {} }),
       });
     }
     throw error;
