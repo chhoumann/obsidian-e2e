@@ -20,6 +20,7 @@ import { executeCommand } from "../core/transport";
 import type { CommandTransport } from "../core/types";
 import { waitForValue } from "../core/wait";
 import { privateHomeEnv } from "../env/resolve-env";
+import { withLinkHandler, writeLinkHandler } from "./link-handler";
 import { ensureSecureDir } from "./security";
 import type { ReadyProbe } from "./types";
 
@@ -308,6 +309,8 @@ export async function launchObsidianInstance(
           `name (--vault).`,
       );
     }
+    const env = obsidianEnv(target, deps);
+    await writeLinkHandler(target.instancePath, target, env);
     const command = withXvfb(
       {
         file: target.obsidianApp,
@@ -316,10 +319,11 @@ export async function launchObsidianInstance(
           "--remote-debugging-port=0",
           ...isolatedProfileArgs(target.userDataPath, platform),
         ],
-        // An obsidian:// link relaunches the executable without --user-data-dir, so
-        // Electron derives the profile from XDG_CONFIG_HOME. Pointing it here lets that
-        // relaunch find this instance's single-instance lock and hand the link over.
-        env: { ...obsidianEnv(target, deps), XDG_CONFIG_HOME: path.dirname(target.userDataPath) },
+        // XDG_CONFIG_HOME keeps the app out of the host's config directory.
+        env: withLinkHandler(
+          { ...env, XDG_CONFIG_HOME: path.dirname(target.userDataPath) },
+          target.instancePath,
+        ),
       },
       { platform, authDir: target.instancePath },
     );

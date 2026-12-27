@@ -171,6 +171,8 @@ export OBSIDIAN_CLI=/opt/Obsidian/obsidian-cli
 bash scripts/e2e.sh
 ```
 
+On Linux, an `obsidian://` link clicked in the instance opens in that same instance, even if the host has no app for such links or opens them in another Obsidian. Other links go to the host's `xdg-open`.
+
 `pnpm exec` or `bunx` work in place of `npx`. Add `.obsidian-e2e-vaults/` and `.obsidian-e2e-artifacts/` to `.gitignore`.
 
 ## Write more tests

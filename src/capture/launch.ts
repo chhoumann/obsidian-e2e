@@ -15,6 +15,7 @@ import {
 } from "../core/launch-command";
 import { privateHomeEnv } from "../env/resolve-env";
 import { toShellExports, writeJson } from "../runner/fs-utils";
+import { withLinkHandler, writeLinkHandler } from "../runner/link-handler";
 import { ensureSecureDir } from "../runner/security";
 
 export const DEFAULT_CDP_PORT = 9333;
@@ -111,6 +112,11 @@ export async function prepareCaptureProfile(
     },
     { mode: 0o600 },
   );
+  const { platform = process.platform, env = process.env } = options;
+  if (platform === "linux") {
+    const obsidianApp = options.obsidianApp ?? defaultObsidianExecutable(platform, env);
+    await writeLinkHandler(profile.home, { obsidianApp, userDataPath: profile.userDataPath }, env);
+  }
 
   const warnings: string[] = [];
   try {
@@ -138,6 +144,7 @@ export function captureLaunchCommand(
   const env = options.env ?? process.env;
   const scale = options.scale ?? DEFAULT_CAPTURE_SCALE;
   const app = options.obsidianApp ?? defaultObsidianExecutable(platform, env);
+  const appEnv = privateHomeEnv(profile.home, env, platform);
   const appArgs = [
     ...(platform === "linux" ? ["--no-sandbox"] : []),
     ...isolatedProfileArgs(profile.userDataPath, platform),
@@ -150,7 +157,11 @@ export function captureLaunchCommand(
     allowGui: options.allowGui,
     headlessOnly: options.headlessOnly,
     ...withXvfb(
-      { file: app, args: appArgs, env: privateHomeEnv(profile.home, env, platform) },
+      {
+        file: app,
+        args: appArgs,
+        env: platform === "linux" ? withLinkHandler(appEnv, profile.home) : appEnv,
+      },
       {
         platform,
         xvfb: options.xvfb,
