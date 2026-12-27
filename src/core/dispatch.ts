@@ -9,7 +9,7 @@ import {
   ObsidianCommandTimeoutError,
   isRecord,
 } from "./errors";
-import { runEvalJson } from "../dev/eval-json";
+import { excerpt, runEvalJson } from "../dev/eval-json";
 import type { CommandTransport, ExecOptions, ExecResult, ObsidianArg } from "./types";
 
 /**
@@ -47,11 +47,7 @@ import type { CommandTransport, ExecOptions, ExecResult, ObsidianArg } from "./t
  */
 export const DISPATCH_COMMAND = "__obsidian-e2e:dispatch";
 
-/**
- * Reads a dispatch's state. Answered by the shim, never by Obsidian's
- * dispatcher: that logs each command it receives, and a pending `eval` returns
- * whatever was logged while it ran as part of its own output.
- */
+/** Reads a dispatch's state. Answered by the shim, never by Obsidian's dispatcher. */
 const POLL_COMMAND = "__obsidian-e2e:poll";
 const NONCE_PREFIX = "nonce=";
 
@@ -172,10 +168,20 @@ export function buildDispatchShimCode(installId: string): string {
     "(()=>{",
     `const existing=globalThis.${DISPATCH_REGISTRY};`,
     // An app kept open across an upgrade can hold a shim that cannot answer
-    // polls. Wrapping it keeps its own dispatches working.
-    "if(existing?.polls){return {installId:existing.installId};}",
-    "const handleCli=window.handleCli;",
-    "if(typeof handleCli!=='function'){return {installId:null};}",
+    // polls or keep eval output quiet. Wrapping it keeps its own dispatches working.
+    "if(existing?.quiet){return {installId:existing.installId};}",
+    "const appHandleCli=window.handleCli;",
+    "if(typeof appHandleCli!=='function'){return {installId:null};}",
+    // Obsidian's dispatcher starts by logging the command it received, and a
+    // pending `eval` returns everything logged while it runs as part of its own
+    // output. Swallow that one line. The original console.log is back before the
+    // command's handler runs, because `eval` replaces and restores it too.
+    "const handleCli=(argv)=>{",
+    "const log=console.log;",
+    "const skipReceived=(...args)=>{console.log=log;if(args[0]!=='Received CLI command'){log.apply(console,args);}};",
+    "console.log=skipReceived;",
+    "try{return appHandleCli(argv);}finally{if(console.log===skipReceived){console.log=log;}}",
+    "};",
     `const installId=${JSON.stringify(installId)};`,
     "const ops=new Map();",
     // TTL-based eviction: an entry is reclaimable only after the deadline its
@@ -210,25 +216,47 @@ export function buildDispatchShimCode(installId: string): string {
     "if(entry.state==='done'){return Promise.resolve(JSON.stringify({installId,state:'done',reply:entry.reply}));}",
     "return new Promise((resolve)=>{const answer=()=>resolve(JSON.stringify(entry.state==='done'?{installId,state:'done',reply:entry.reply}:{installId,state:'pending'}));const timer=setTimeout(answer,Math.max(0,entry.graceEndsAtMs-Date.now()));entry.settled.then(()=>{clearTimeout(timer);answer();});});",
     "};",
-    `globalThis.${DISPATCH_REGISTRY}={installId,ops,polls:true};`,
+    `globalThis.${DISPATCH_REGISTRY}={installId,ops,polls:true,quiet:true};`,
     "return {installId};",
     "})()",
   ].join("");
 }
 
+/**
+ * The shim answers with one line of JSON. The CLI can print lines of its own
+ * around it, such as its notice that the Obsidian installer is out of date.
+ */
+function findShimReply<T>(
+  stdout: string,
+  parse: (reply: Record<string, unknown>, installId: string) => T | null,
+): T | null {
+  for (const line of stdout.split("\n")) {
+    let reply: unknown;
+    try {
+      reply = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (isRecord(reply) && typeof reply.installId === "string") {
+      const parsed = parse(reply, reply.installId);
+      if (parsed !== null) return parsed;
+    }
+  }
+  return null;
+}
+
 /** Parse a poll's stdout; `null` means the shim is gone. Throws on any other reply. */
 function parseDispatchPoll(stdout: string): DispatchPollResult | null {
-  if (stdout.includes(`"${POLL_COMMAND}" not found`)) return null;
-  const parsed: unknown = JSON.parse(stdout);
-  if (
-    isRecord(parsed) &&
-    typeof parsed.installId === "string" &&
-    (typeof parsed.reply === "string" || parsed.reply === null) &&
-    (parsed.state === "done" || parsed.state === "missing" || parsed.state === "pending")
-  ) {
-    return { installId: parsed.installId, reply: parsed.reply, state: parsed.state };
+  const result = findShimReply<DispatchPollResult>(stdout, ({ reply, state }, installId) =>
+    (typeof reply === "string" || reply === null) &&
+    (state === "done" || state === "missing" || state === "pending")
+      ? { installId, reply, state }
+      : null,
+  );
+  if (result === null && !stdout.includes(`"${POLL_COMMAND}" not found`)) {
+    throw new Error(`Unrecognized dispatch poll reply: ${excerpt(stdout)}`);
   }
-  throw new Error(`Unrecognized dispatch poll reply: ${stdout}`);
+  return result;
 }
 
 function buildDispatchArgvPayload(
@@ -271,31 +299,11 @@ function isDispatchVerbNotFound(stdout: string): boolean {
 
 /** Parse a dispatch attempt's stdout; `null` means it is not a shim envelope. */
 export function parseDispatchEnvelope(stdout: string): DispatchEnvelope | null {
-  let parsed: unknown;
-
-  try {
-    parsed = JSON.parse(stdout.trim());
-  } catch {
+  return findShimReply<DispatchEnvelope>(stdout, ({ reply, state }, installId) => {
+    if (state === "stale" || state === "pending") return { installId, state };
+    if (state === "done" && typeof reply === "string") return { installId, reply, state };
     return null;
-  }
-
-  if (!isRecord(parsed) || typeof parsed.installId !== "string") {
-    return null;
-  }
-
-  if (parsed.state === "stale") {
-    return { installId: parsed.installId, state: "stale" };
-  }
-
-  if (parsed.state === "pending") {
-    return { installId: parsed.installId, state: "pending" };
-  }
-
-  if (parsed.state === "done" && typeof parsed.reply === "string") {
-    return { installId: parsed.installId, reply: parsed.reply, state: "done" };
-  }
-
-  return null;
+  });
 }
 
 const INSTALL_DEADLINE = Symbol("install-deadline");
@@ -386,7 +394,9 @@ export async function runRecoverableArgv(
     causeError?: unknown,
   ) =>
     new ObsidianCommandDispatchError(
-      `${message} (command "${command}", nonce ${nonce})`,
+      `${message} (command "${command}", nonce ${nonce})${
+        causeError instanceof Error ? `. Last error: ${excerpt(causeError.message)}` : ""
+      }`,
       reason,
       nonce,
       directArgv,
@@ -586,7 +596,7 @@ export async function runRecoverableArgv(
             // would risk a double run. Treat the fate as unknown and let the
             // polls classify the context.
             unknownFateAttempts += 1;
-            lastError = new Error(`Unrecognized dispatch reply: ${attempt.stdout}`);
+            lastError = new Error(`Unrecognized dispatch reply: ${excerpt(attempt.stdout)}`);
           } else if (envelope === null || envelope.state === "stale") {
             // Obsidian's parser answered "command not found" (the shim is gone
             // and the inner command was never parsed) or the live shim refused
