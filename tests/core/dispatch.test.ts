@@ -106,7 +106,6 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
   globals.handleCli = realHandleCli;
 
   const delayed: Array<() => Promise<string>> = [];
-  const dispatchReplies: string[] = [];
   const requests: string[][] = [];
   let behaviorFor: (request: ExecuteRequest) => RequestBehavior = () => undefined;
   let noise: (reply: string, argv: string[]) => string = (reply) => reply;
@@ -185,10 +184,6 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
     }
 
     const output = await served;
-    if (command === DISPATCH_COMMAND) {
-      dispatchReplies.push(output);
-    }
-
     return createExecResult(
       request.bin,
       request.argv,
@@ -204,7 +199,6 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
         vault: "test",
       }),
     delayed,
-    dispatchReplies,
     flushDelayed: async () => {
       const pending = delayed.splice(0);
       return Promise.all(pending.map((fire) => fire()));
@@ -236,12 +230,7 @@ function installRequests(requests: string[][]): string[][] {
 }
 
 describe("dispatch protocol helpers", () => {
-  it("parses pending and stale envelopes without rejecting extra keys", () => {
-    expect(
-      parseDispatchEnvelope(
-        JSON.stringify({ installId: "gen-1", reply: "ignored", state: "pending", extra: true }),
-      ),
-    ).toEqual({ installId: "gen-1", state: "pending" });
+  it("parses stale envelopes without rejecting extra keys", () => {
     expect(
       parseDispatchEnvelope(
         JSON.stringify({ installId: "gen-1", reply: "ignored", state: "stale", extra: true }),
@@ -336,6 +325,59 @@ describe("runRecoverableExec via client.exec", () => {
     expect(result.stdout).toBe("1\n");
     expect(calls).toBe(1);
   }, 2000);
+
+  it("takes one request for a command that settles after a few milliseconds", async () => {
+    const harness = createDispatchHarness({
+      key: async () => {
+        await sleep(10);
+        return "{}";
+      },
+    });
+    const client = harness.createClient();
+    await client.exec("key");
+    harness.requests.length = 0;
+
+    await expect(client.exec("key")).resolves.toMatchObject({ stdout: "{}\n" });
+
+    expect(harness.requests.map(([, command]) => command)).toEqual([DISPATCH_COMMAND]);
+  });
+
+  it("returns a slow command's reply when it settles, not at the next poll", async () => {
+    let settle!: (reply: string) => void;
+    const harness = createDispatchHarness({
+      slow: () => new Promise<string>((resolve) => (settle = resolve)),
+    });
+    harness.setNoise((reply, argv) => {
+      if (pollRequests([argv]).length) settle("ran");
+      return reply;
+    });
+
+    const result = await harness.createClient().exec("slow");
+
+    expect(result.stdout).toBe("ran\n");
+    expect(dispatchRequests(harness.requests)).toHaveLength(1);
+    expect(pollRequests(harness.requests)).toHaveLength(1);
+  });
+
+  it("recovers a slow command's silent reply when the first poll fails", async () => {
+    const harness = createDispatchHarness({
+      slow: async () => {
+        await sleep(250);
+        return "ran";
+      },
+    });
+    harness.setBehavior(({ argv }) => {
+      if (argv[1] === DISPATCH_COMMAND) return "silent-reply";
+      return pollRequests([argv]).length && pollRequests(harness.requests).length === 1
+        ? "timeout"
+        : undefined;
+    });
+
+    const result = await harness.createClient().exec("slow", {}, { timeoutMs: 2_000 });
+
+    expect(result.stdout).toBe("ran\n");
+    expect(dispatchRequests(harness.requests)).toHaveLength(1);
+  });
 
   it("keeps status polls out of the output of a pending eval", async () => {
     const harness = createDispatchHarness({});
@@ -455,6 +497,22 @@ describe("runRecoverableExec via client.exec", () => {
     await harness.createClient(false).exec("other");
 
     expect((await result).stdout).toBe("=> done\n");
+  });
+
+  it("wraps a shim from a release that did not hold replies, keeping eval's log", async () => {
+    const harness = createDispatchHarness({});
+    const { holds, ...earlier } = (0, eval)(
+      `${buildDispatchShimCode("earlier-release")},globalThis.${SHIM_GLOBAL}`,
+    ) as { holds: boolean };
+    expect(holds).toBe(true);
+    (globalThis as MutableGlobal)[SHIM_GLOBAL] = earlier;
+
+    const result = await harness
+      .createClient()
+      .exec("eval", { code: "console.log('one'), console.log('two'), 3" });
+
+    expect(result.stdout).toBe("one\ntwo\n=> 3\n");
+    expect((globalThis as MutableGlobal)[SHIM_GLOBAL]).toMatchObject({ holds: true });
   });
 
   it("wraps a shim from a release whose polls were evals", async () => {
@@ -625,7 +683,7 @@ describe("runRecoverableExec via client.exec", () => {
     expect((error as ObsidianCommandDispatchError).reason).toBe("still-pending");
   });
 
-  it("reports still-pending after a clean pending acknowledgement", async () => {
+  it("reports still-pending when the handler has not settled by the deadline", async () => {
     const harness = createDispatchHarness({
       forever: () => new Promise(() => {}),
     });
@@ -635,10 +693,6 @@ describe("runRecoverableExec via client.exec", () => {
 
     expect(error).toBeInstanceOf(ObsidianCommandDispatchError);
     expect((error as ObsidianCommandDispatchError).reason).toBe("still-pending");
-    expect(harness.dispatchReplies.map((reply) => parseDispatchEnvelope(reply))).toContainEqual({
-      installId: expect.any(String),
-      state: "pending",
-    });
     expect(dispatchRequests(harness.requests)).toHaveLength(1);
   });
 
@@ -835,7 +889,7 @@ describe("runRecoverableExec via client.exec", () => {
 });
 
 describe("dispatch shim", () => {
-  it("returns done in one roundtrip when the handler settles inside grace", async () => {
+  it("returns done in one roundtrip", async () => {
     let runs = 0;
     createDispatchHarness({
       quick: () => {
@@ -850,7 +904,7 @@ describe("dispatch shim", () => {
 
     const reply = await handleCli([
       DISPATCH_COMMAND,
-      `payload=${JSON.stringify({ argv: ["quick"], graceMs: 20, installId: "gen-1", nonce: "n1" })}`,
+      `payload=${JSON.stringify({ argv: ["quick"], installId: "gen-1", nonce: "n1" })}`,
     ]);
 
     expect(JSON.parse(reply)).toEqual({
@@ -861,30 +915,24 @@ describe("dispatch shim", () => {
     expect(runs).toBe(1);
   });
 
-  it("returns pending after entry grace without dispatching a duplicate", async () => {
-    let runs = 0;
+  it("holds the reply until the command settles", async () => {
+    let settle!: (reply: string) => void;
     createDispatchHarness({
-      forever: () => {
-        runs += 1;
-        return new Promise(() => {});
-      },
+      slow: () => new Promise<string>((resolve) => (settle = resolve)),
     });
     (0, eval)(buildDispatchShimCode("gen-1"));
     const handleCli = (globalThis as MutableGlobal).handleCli as (
       argv: string[],
     ) => Promise<string>;
-    const request = [
-      DISPATCH_COMMAND,
-      `payload=${JSON.stringify({ argv: ["forever"], graceMs: 20, installId: "gen-1", nonce: "n1" })}`,
-    ];
 
-    await expect(handleCli(request)).resolves.toBe(
-      JSON.stringify({ installId: "gen-1", state: "pending" }),
-    );
-    await expect(handleCli(request)).resolves.toBe(
-      JSON.stringify({ installId: "gen-1", state: "pending" }),
-    );
-    expect(runs).toBe(1);
+    const reply = handleCli([
+      DISPATCH_COMMAND,
+      `payload=${JSON.stringify({ argv: ["slow"], installId: "gen-1", nonce: "n1" })}`,
+    ]);
+
+    await expect(Promise.race([reply, sleep(20).then(() => "held")])).resolves.toBe("held");
+    settle("ok");
+    expect(JSON.parse(await reply)).toEqual({ installId: "gen-1", reply: "ok", state: "done" });
   });
 
   it("joins duplicate arrivals before a fast handler settles", async () => {
@@ -902,7 +950,7 @@ describe("dispatch shim", () => {
     ) => Promise<string>;
     const request = [
       DISPATCH_COMMAND,
-      `payload=${JSON.stringify({ argv: ["quick"], graceMs: 50, installId: "gen-1", nonce: "n1" })}`,
+      `payload=${JSON.stringify({ argv: ["quick"], installId: "gen-1", nonce: "n1" })}`,
     ];
 
     const replies = await Promise.all([handleCli(request), handleCli(request)]);

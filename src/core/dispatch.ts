@@ -36,10 +36,10 @@ import type { CommandTransport, ExecOptions, ExecResult, ObsidianArg } from "./t
  *   stores the final reply on settle, and dedups: a second arrival of the same
  *   nonce joins the original run instead of re-dispatching. Payloads pinned to
  *   another generation are refused (`state:'stale'`) without dispatching.
- * - The client sends one dispatch attempt; if the
- *   reply is lost it polls the registry with idempotent reads, and resends the
- *   same nonce only when the registry proves the command never dispatched in
- *   the pinned generation.
+ * - The client sends one dispatch attempt, whose reply arrives when the command
+ *   settles. While it waits, it polls the registry with idempotent reads, so a
+ *   lost reply is noticed. It resends the same nonce only when the registry
+ *   proves the command never dispatched in the pinned generation.
  *
  * Together nonce dedup + generation pinning give at-most-once execution
  * unconditionally, and exactly-once whenever the renderer context survives -
@@ -144,12 +144,7 @@ interface DispatchStaleEnvelope {
   state: "stale";
 }
 
-interface DispatchPendingEnvelope {
-  installId: string;
-  state: "pending";
-}
-
-type DispatchEnvelope = DispatchDoneEnvelope | DispatchPendingEnvelope | DispatchStaleEnvelope;
+type DispatchEnvelope = DispatchDoneEnvelope | DispatchStaleEnvelope;
 
 interface DispatchPollResult {
   installId: string;
@@ -167,16 +162,18 @@ export function buildDispatchShimCode(installId: string): string {
   return [
     "(()=>{",
     `const existing=globalThis.${DISPATCH_REGISTRY};`,
-    // An app kept open across an upgrade can hold a shim that cannot answer
-    // polls or keep eval output quiet. Wrapping it keeps its own dispatches working.
-    "if(existing?.quiet){return {installId:existing.installId};}",
+    // An app kept open across an upgrade can hold a shim that cannot answer polls,
+    // keep eval output quiet, or hold a reply until the command settles. Wrapping
+    // it keeps its own dispatches working.
+    "if(existing?.holds){return {installId:existing.installId};}",
     "const appHandleCli=window.handleCli;",
     "if(typeof appHandleCli!=='function'){return {installId:null};}",
     // Obsidian's dispatcher starts by logging the command it received, and a
     // pending `eval` returns everything logged while it runs as part of its own
     // output. Swallow that one line. The original console.log is back before the
-    // command's handler runs, because `eval` replaces and restores it too.
-    "const handleCli=(argv)=>{",
+    // command's handler runs, because `eval` replaces and restores it too. A
+    // wrapped shim that already does this must do it alone, for the same reason.
+    "const handleCli=existing?.quiet?appHandleCli:(argv)=>{",
     "const log=console.log;",
     "const skipReceived=(...args)=>{console.log=log;if(args[0]!=='Received CLI command'){log.apply(console,args);}};",
     "console.log=skipReceived;",
@@ -204,7 +201,7 @@ export function buildDispatchShimCode(installId: string): string {
     "let entry=ops.get(nonce);",
     "if(!entry){",
     "const now=Date.now();",
-    "entry={state:'pending',reply:null,settled:null,expiresAt:payload.expiresAt??(now+(payload.ttlMs??Infinity)),graceEndsAtMs:now+(payload.graceMs??0)};",
+    "entry={state:'pending',reply:null,settled:null,expiresAt:payload.expiresAt??(now+(payload.ttlMs??Infinity))};",
     // Reply formatting mirrors Obsidian's main process exactly (a falsy
     // resolution writes nothing - `d && b(d)`; string throw -> "Error: " + s;
     // other throw -> String(err)), so the recovered output is byte-identical
@@ -213,10 +210,9 @@ export function buildDispatchShimCode(installId: string): string {
     "ops.set(nonce,entry);",
     "evictExpired();",
     "}",
-    "if(entry.state==='done'){return Promise.resolve(JSON.stringify({installId,state:'done',reply:entry.reply}));}",
-    "return new Promise((resolve)=>{const answer=()=>resolve(JSON.stringify(entry.state==='done'?{installId,state:'done',reply:entry.reply}:{installId,state:'pending'}));const timer=setTimeout(answer,Math.max(0,entry.graceEndsAtMs-Date.now()));entry.settled.then(()=>{clearTimeout(timer);answer();});});",
+    "return entry.settled.then((reply)=>JSON.stringify({installId,state:'done',reply}));",
     "};",
-    `globalThis.${DISPATCH_REGISTRY}={installId,ops,polls:true,quiet:true};`,
+    `globalThis.${DISPATCH_REGISTRY}={installId,ops,polls:true,quiet:true,holds:true};`,
     "return {installId};",
     "})()",
   ].join("");
@@ -300,7 +296,7 @@ function isDispatchVerbNotFound(stdout: string): boolean {
 /** Parse a dispatch attempt's stdout; `null` means it is not a shim envelope. */
 export function parseDispatchEnvelope(stdout: string): DispatchEnvelope | null {
   return findShimReply<DispatchEnvelope>(stdout, ({ reply, state }, installId) => {
-    if (state === "stale" || state === "pending") return { installId, state };
+    if (state === "stale") return { installId, state };
     if (state === "done" && typeof reply === "string") return { installId, reply, state };
     return null;
   });
@@ -530,14 +526,28 @@ export async function runRecoverableArgv(
   };
   // The CLI can keep its socket open after losing a reply. Observe the
   // registry concurrently and retire the redundant client once either
-  // channel answers. Only the registry can authorize another send.
+  // channel answers. A command still running is no answer: its reply is the
+  // first to know when it settles. Only the registry can authorize another send.
   const sendOrObserve = async (payload: string) => {
     const stop = new AbortController();
     const scope = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
     const observe = async () => {
-      await delay(Math.min(DISPATCH_POLL_INTERVAL_MS, remaining()), undefined, { signal: scope });
-      scope.throwIfAborted();
-      return { observed: await poll({ ...internalOptions(), signal: scope }) };
+      for (let polls = 1; ; polls++) {
+        await delay(Math.max(0, Math.min(dispatchPollDelayMs(polls), remaining())), undefined, {
+          signal: scope,
+        });
+        if (remaining() <= 0) return { observed: undefined };
+        try {
+          const observed = await poll({ ...internalOptions(), signal: scope });
+          if (observed?.state !== "pending" || observed.installId !== installId) {
+            return { observed };
+          }
+          confirmedRunning = true;
+        } catch (error) {
+          if (scope.aborted) throw error;
+          lastError = error;
+        }
+      }
     };
     try {
       const send = ctx
@@ -550,13 +560,7 @@ export async function runRecoverableArgv(
           timeoutMs: budget(),
         })
         .then((attempt) => ({ attempt }));
-      return await Promise.race([
-        send,
-        observe().catch((error) => {
-          if (scope.aborted) throw error;
-          return send;
-        }),
-      ]);
+      return await Promise.race([send, observe()]);
     } finally {
       stop.abort();
     }
@@ -584,9 +588,7 @@ export async function runRecoverableArgv(
           const { attempt } = result;
           const envelope = parseDispatchEnvelope(attempt.stdout);
 
-          if (envelope?.state === "pending") {
-            confirmedRunning = true;
-          } else if (envelope === null && !isDispatchVerbNotFound(attempt.stdout)) {
+          if (envelope === null && !isDispatchVerbNotFound(attempt.stdout)) {
             // A served reply that is neither a shim envelope nor Obsidian's
             // not-found answer for the dispatch verb. The known producer is a
             // renderer teardown mid-request (Obsidian's main process converts
