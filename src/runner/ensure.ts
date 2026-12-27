@@ -1,6 +1,7 @@
 import { deadlineSignal } from "../core/deadline";
 import { createDispatchState } from "../core/dispatch";
 import { ObsidianCommandTimeoutError } from "../core/errors";
+import { DisplayLostError } from "../core/xvfb";
 import type { ObsidianExecDependencies } from "./launch";
 import {
   applyRunnerAppConfig as realApplyRunnerAppConfig,
@@ -83,7 +84,8 @@ export interface EnsureResult {
  * forget it. Reads the previous marker BEFORE prepare rewrites it, so the reuse
  * guard can compare the running instance's launch-time app version against the
  * version we just resolved.
- * An `exec.timeoutMs` that runs out rejects with {@link InstanceTimeoutError}.
+ * An `exec.timeoutMs` that runs out rejects with {@link InstanceTimeoutError}, and
+ * a private display that ends during the bring-up with {@link DisplayLostError}.
  */
 export async function ensureObsidianInstance(
   options: InstanceOptions,
@@ -120,6 +122,7 @@ export async function ensureObsidianInstance(
       lastResult = "";
     });
   } catch (error) {
+    if (exec.signal?.reason instanceof DisplayLostError) throw exec.signal.reason;
     // Timers can fire a moment before the clock reaches the deadline, so the
     // clock alone does not tell whether the limit ended a step.
     const expired =
@@ -245,7 +248,10 @@ async function bringUp(
     waitFor(`Obsidian to open ${vaultName}`);
     exec.signal?.throwIfAborted();
     if (exec.timeoutMs === 0) throw new Error("Instance deadline expired before launch");
-    await launchObsidianInstance(launchTarget, exec);
+    const displayLost = await launchObsidianInstance(launchTarget, exec);
+    if (displayLost) {
+      exec.signal = exec.signal ? AbortSignal.any([exec.signal, displayLost]) : displayLost;
+    }
     await waitForInstanceReady(readyTarget, exec);
     await stampInstanceMarkerAppVersion(options.instancePath, resolvedAppVersion);
   }
