@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 import { createObsidianClient } from "../../src/core/client";
 import {
@@ -28,7 +28,31 @@ afterEach(() => {
   delete globals[SHIM_GLOBAL];
   delete globals.handleCli;
   delete globals.window;
+  vi.restoreAllMocks();
 });
+
+/**
+ * Obsidian's `eval` handler: it collects console.log output while the code runs
+ * and replies with that output, followed by the value unless it is undefined.
+ */
+async function obsidianEval({ code = "" }: Record<string, string>): Promise<string> {
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...args: unknown[]) => {
+    lines.push(args.map((arg) => (typeof arg === "string" ? arg : JSON.stringify(arg))).join(" "));
+    log.apply(console, args);
+  };
+  try {
+    const value = (await (0, eval)(code)) as string | undefined;
+    if (value !== undefined) lines.push(`=> ${value}`);
+    return lines.join("\n") || "(no output)";
+  } finally {
+    console.log = log;
+  }
+}
+
+const evalAfter = (ms: number, value: string) =>
+  `new Promise((resolve) => setTimeout(() => resolve(${value}), ${ms}))`;
 
 type RequestBehavior =
   | "delay-request"
@@ -45,10 +69,10 @@ type CommandHandler = (flags: Record<string, string>) => unknown;
 /**
  * Emulates the whole in-app side of the protocol by actually executing the
  * generated shim/install/poll code in this process: `window.handleCli` is a
- * miniature Obsidian dispatcher over `handlers` (string throws and all), the
- * transport serves `eval` commands by evaluating their code against the real
- * `globalThis`, and every other command is relayed through the current
- * `window.handleCli` exactly like Obsidian's main process does. Behaviors
+ * miniature Obsidian dispatcher over `handlers` (string throws and all) that
+ * logs each command and has Obsidian's `eval`, and the transport relays every
+ * command through the current `window.handleCli` exactly like Obsidian's main
+ * process does. `noise` adds log lines around the CLI's replies. Behaviors
  * model the observed transport failures: `drop-reply` executes the command and
  * then throws (delivered, reply lost); `delay-request` queues the execution
  * for a later `flushDelayed()` and throws (request stuck in the bridge);
@@ -57,9 +81,11 @@ type CommandHandler = (flags: Record<string, string>) => unknown;
 function createDispatchHarness(handlers: Record<string, CommandHandler>) {
   const globals = globalThis as MutableGlobal;
   globals.window = globalThis;
+  vi.spyOn(console, "log").mockImplementation(() => {});
   const realHandleCli = async (argv: string[]) => {
+    console.log("Received CLI command", argv);
     const [name = "", ...tokens] = argv;
-    const handler = handlers[name];
+    const handler = handlers[name] ?? (name === "eval" ? obsidianEval : undefined);
 
     if (!handler) {
       throw `Command "${name}" not found. It may require a plugin to be enabled.`;
@@ -83,12 +109,7 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
   const dispatchReplies: string[] = [];
   const requests: string[][] = [];
   let behaviorFor: (request: ExecuteRequest) => RequestBehavior = () => undefined;
-  // Obsidian logs every command its own dispatcher receives, and a pending
-  // `eval` returns what was logged while it ran ahead of its result.
-  const pendingEvalLogs = new Set<string[]>();
-  const logReceived = (argv: string[]) => {
-    for (const log of pendingEvalLogs) log.push(`Received CLI command ${JSON.stringify(argv)}`);
-  };
+  let noise: (reply: string, argv: string[]) => string = (reply) => reply;
 
   const serveThroughHandleCli = async (command: string, tokens: string[]): Promise<string> => {
     // Fall back to the unwrapped dispatcher when a test removed
@@ -126,10 +147,8 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
     }
 
     if (command === "eval") {
-      logReceived([command, ...tokens]);
-      const code = (tokens[0] ?? "").slice("code=".length);
-      const output = (await (0, eval)(code)) as string;
-      return createExecResult(request.bin, request.argv, output);
+      const output = await serveThroughHandleCli(command, tokens);
+      return createExecResult(request.bin, request.argv, noise(output, request.argv));
     }
 
     if (behavior === "delay-request") {
@@ -170,7 +189,11 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
       dispatchReplies.push(output);
     }
 
-    return createExecResult(request.bin, request.argv, output ? `${output}\n` : "");
+    return createExecResult(
+      request.bin,
+      request.argv,
+      noise(output ? `${output}\n` : "", request.argv),
+    );
   };
 
   return {
@@ -188,12 +211,8 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
     },
     realHandleCli,
     requests,
-    runCapturingEval: async (ms: number) => {
-      const log: string[] = [];
-      pendingEvalLogs.add(log);
-      await sleep(ms);
-      pendingEvalLogs.delete(log);
-      return [...log, "=> done"].join("\n");
+    setNoise: (next: typeof noise) => {
+      noise = next;
     },
     setBehavior: (next: (request: ExecuteRequest) => RequestBehavior) => {
       behaviorFor = next;
@@ -319,12 +338,123 @@ describe("runRecoverableExec via client.exec", () => {
   }, 2000);
 
   it("keeps status polls out of the output of a pending eval", async () => {
-    const harness = createDispatchHarness({ eval: () => harness.runCapturingEval(450) });
+    const harness = createDispatchHarness({});
 
-    const result = await harness.createClient().exec("eval", { code: "slow()" });
+    const result = await harness.createClient().exec("eval", { code: evalAfter(450, "'done'") });
 
     expect(result.stdout).toBe("=> done\n");
     expect(pollRequests(harness.requests).length).toBeGreaterThan(0);
+  });
+
+  it.each([
+    ["another client", true],
+    ["a plain CLI call", false],
+  ])("keeps a command from %s out of the output of a pending eval", async (_, recoverable) => {
+    const harness = createDispatchHarness({ other: () => "other" });
+    const client = harness.createClient();
+
+    const value = client.exec("eval", { code: evalAfter(60, "'done'") });
+    const nothing = client.exec("eval", { code: evalAfter(60, "undefined") });
+    await sleep(20);
+    await harness.createClient(recoverable).exec("other");
+
+    expect((await value).stdout).toBe("=> done\n");
+    expect((await nothing).stdout).toBe("(no output)\n");
+  });
+
+  it("still returns what the evaluated code logs", async () => {
+    const harness = createDispatchHarness({});
+
+    const result = await harness
+      .createClient()
+      .exec("eval", { code: "console.log('Received', 1), console.log('two'), 3" });
+
+    expect(result.stdout).toBe("Received 1\ntwo\n=> 3\n");
+  });
+
+  const received = (argv: string[]) => `Received CLI command ${JSON.stringify(argv.slice(1))}\n`;
+
+  it.each<[string, (reply: string, argv: string[]) => string]>([
+    ["before", (reply, argv) => `Installer is out of date\n${received(argv)}${reply}`],
+    ["after", (reply, argv) => `${reply.trimEnd()}\n${received(argv)}Bye\n`],
+    ["around", (reply, argv) => `${received(argv)}${reply.trimEnd()}\n${received(argv)}`],
+  ])("reads replies with CLI log lines %s them", async (_, noise) => {
+    let runs = 0;
+    const harness = createDispatchHarness({
+      slow: async () => {
+        await sleep(150);
+        return `run ${++runs}`;
+      },
+    });
+    harness.setNoise(noise);
+    const client = harness.createClient();
+
+    const result = await client.exec("slow", {}, { timeoutMs: 2_000 });
+
+    expect(result.stdout).toBe("run 1\n");
+    expect(pollRequests(harness.requests).length).toBeGreaterThan(0);
+    await expect(client.dev.evalJson("[1, 'two']")).resolves.toEqual([1, "two"]);
+    await expect(client.dev.eval("41 + 1")).resolves.toBe(42);
+  });
+
+  it("reads the stored result when a log line replaced the reply, without a second run", async () => {
+    let runs = 0;
+    const harness = createDispatchHarness({ mutate: () => `run ${++runs}` });
+    harness.setNoise((reply, argv) => (argv[1] === DISPATCH_COMMAND ? received(argv) : reply));
+
+    const result = await harness.createClient().exec("mutate", {}, { timeoutMs: 2_000 });
+
+    expect(result.stdout).toBe("run 1\n");
+    expect(runs).toBe(1);
+    expect(dispatchRequests(harness.requests)).toHaveLength(1);
+  });
+
+  it("fails with the raw output when no result ever arrives, without a second run", async () => {
+    let runs = 0;
+    const harness = createDispatchHarness({ mutate: () => `run ${++runs}` });
+    harness.setNoise((reply, argv) => (argv[1] === "eval" ? reply : received(argv)));
+
+    await expect(
+      harness.createClient().exec("mutate", {}, { timeoutMs: 400 }),
+    ).rejects.toMatchObject({
+      message: expect.stringMatching(/Last error: Unrecognized dispatch .*Received CLI command/u),
+      name: "ObsidianCommandDispatchError",
+      reason: "ambiguous-delivery",
+    });
+    expect(runs).toBe(1);
+    expect(dispatchRequests(harness.requests)).toHaveLength(1);
+  });
+
+  it("keeps the error short when a command with a large payload times out", async () => {
+    const harness = createDispatchHarness({});
+    harness.setBehavior(({ argv }) => (argv[1] === DISPATCH_COMMAND ? "timeout" : undefined));
+    const code = `"${"x".repeat(100_000)}"`;
+
+    const error = await harness
+      .createClient()
+      .exec("eval", { code }, { timeoutMs: 100 })
+      .catch((caught: unknown) => caught as ObsidianCommandDispatchError);
+
+    expect(error).toBeInstanceOf(ObsidianCommandDispatchError);
+    const { message } = error as ObsidianCommandDispatchError;
+    expect(message).toMatch(/Last error: Command timed out after/u);
+    expect(message.length).toBeLessThan(5_000);
+  });
+
+  it("wraps a shim from a release that let commands log into a pending eval", async () => {
+    const harness = createDispatchHarness({ other: () => "other" });
+    (globalThis as MutableGlobal)[SHIM_GLOBAL] = {
+      installId: "earlier-release",
+      ops: new Map(),
+      polls: true,
+    };
+    const client = harness.createClient();
+
+    const result = client.exec("eval", { code: evalAfter(60, "'done'") }, { timeoutMs: 1_000 });
+    await sleep(20);
+    await harness.createClient(false).exec("other");
+
+    expect((await result).stdout).toBe("=> done\n");
   });
 
   it("wraps a shim from a release whose polls were evals", async () => {

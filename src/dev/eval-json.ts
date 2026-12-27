@@ -288,7 +288,7 @@ export async function runEvalJsonAsync<T>(
 }
 
 export function parseDevEvalOutput<T>(raw: string): T {
-  const normalized = normalizeEvalOutput(raw);
+  const normalized = extractEvalResult(raw);
 
   try {
     return JSON.parse(normalized) as T;
@@ -298,7 +298,7 @@ export function parseDevEvalOutput<T>(raw: string): T {
 }
 
 export function parseEvalJsonEnvelope<T>(raw: string, frame?: EvalJsonFrame): T {
-  const payload = frame ? extractFramedPayload(raw, frame) : normalizeEvalOutput(raw);
+  const payload = frame ? extractFramedPayload(raw, frame) : extractEvalResult(raw);
   const envelope = JSON.parse(payload) as EvalJsonEnvelope;
 
   return unwrapEvalJsonEnvelope<T>(envelope);
@@ -315,25 +315,47 @@ function unwrapEvalJsonEnvelope<T>(envelope: EvalJsonEnvelope): T {
 }
 
 function extractFramedPayload(raw: string, frame: EvalJsonFrame): string {
-  // First begin / last end: the envelope is a single write, so the real begin
-  // marker precedes any inner occurrence of the marker text in the serialized
-  // value, and the real end marker follows it. The per-call nonce keeps
-  // surrounding plugin output from ever containing either marker.
-  const beginIndex = raw.indexOf(frame.begin);
-  const endIndex = raw.lastIndexOf(frame.end);
+  // The envelope is one line of JSON right after the begin marker. A logged copy
+  // of the command also holds both markers, but as code on a line of its own.
+  // Last end: the serialized value may contain the marker text.
+  const beginIndex = raw.indexOf(`${frame.begin}{"ok":`);
+  const line =
+    beginIndex === -1 ? "" : raw.slice(beginIndex + frame.begin.length).split("\n", 1)[0]!;
+  const endIndex = line.lastIndexOf(frame.end);
 
-  if (beginIndex === -1 || endIndex < beginIndex + frame.begin.length) {
-    const excerpt = raw.length > 2_000 ? `${raw.slice(0, 2_000)}… (${raw.length} chars)` : raw;
+  if (endIndex === -1) {
     throw new Error(
-      `Obsidian eval output did not contain the framed JSON result envelope. Raw output: ${excerpt}`,
+      `Obsidian eval output did not contain the framed JSON result envelope. Raw output: ${excerpt(raw)}`,
     );
   }
 
-  return raw.slice(beginIndex + frame.begin.length, endIndex);
+  return line.slice(0, endIndex);
 }
 
-function normalizeEvalOutput(raw: string): string {
-  return raw.startsWith("=> ") ? raw.slice(3) : raw;
+/**
+ * Obsidian prints what was logged while the code ran, then `=> <value>`. The log
+ * can include its own line for each CLI command it received in the meantime.
+ */
+function extractEvalResult(raw: string): string {
+  const result = /^=>(?: |$)/mu.exec(raw);
+  if (result) {
+    return raw.slice(result.index + result[0].length);
+  }
+
+  const output = raw
+    .split("\n")
+    .filter((line) => !line.startsWith("Received CLI command "))
+    .join("\n");
+  if (output.trim() === "") {
+    throw new Error(
+      `Obsidian eval output did not contain a result: the code returned undefined, or the reply was cut off. The code may have run and was not sent again. Raw output: ${excerpt(raw)}`,
+    );
+  }
+  return output;
+}
+
+export function excerpt(raw: string): string {
+  return raw.length > 2_000 ? `${raw.slice(0, 2_000)}… (${raw.length} chars)` : raw;
 }
 
 function decodeEvalJsonValue(value: unknown): unknown {

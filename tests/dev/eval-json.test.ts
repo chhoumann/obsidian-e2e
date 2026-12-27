@@ -4,6 +4,7 @@ import { DevEvalError } from "../../src/core/errors";
 import {
   buildEvalJsonCode,
   createEvalJsonFrame,
+  parseDevEvalOutput,
   parseEvalJsonEnvelope,
   runEvalJson,
 } from "../../src/dev/eval-json";
@@ -96,5 +97,68 @@ describe("runEvalJson with plugin output on the eval channel", () => {
     await expect(runEvalJson(dev, "compute()")).rejects.toThrowError(
       /did not contain the framed JSON result envelope/,
     );
+  });
+});
+
+// Obsidian logs each CLI command with its arguments, so for evalJson the line
+// also holds the generated code and its frame markers.
+describe("eval output with Obsidian's own CLI log lines", () => {
+  const received = (code: string) =>
+    `Received CLI command ${JSON.stringify(["eval", `code=${code}`])}`;
+  const layouts: Array<[string, (log: string, result: string) => string[]]> = [
+    ["before", (log, result) => [log, result]],
+    ["after", (log, result) => [result, log]],
+    ["before and after", (log, result) => [log, log, result, log, log]],
+  ];
+
+  it.each(layouts)("evalJson reads a result with log lines %s it", async (_, layout) => {
+    const dev = stubDev((code) =>
+      layout(received(code), `=> ${String((0, eval)(code))}`).join("\n"),
+    );
+
+    await expect(runEvalJson(dev, "({ text: 'a\\nb', list: [1] })")).resolves.toEqual({
+      list: [1],
+      text: "a\nb",
+    });
+    await expect(runEvalJson(dev, "missing()")).rejects.toThrowError(DevEvalError);
+  });
+
+  it("eval reads a result with log lines before it", () => {
+    const parse = (result: string) => parseDevEvalOutput(`${received("1")}\n${result}`);
+
+    expect(parse("=> 42")).toBe(42);
+    expect(parse('=> {\n  "a": 1\n}')).toEqual({ a: 1 });
+    expect(parse("=> first\n=> second")).toBe("first\n=> second");
+    expect(parse("=> ")).toBe("");
+    expect(parse("Error: boom")).toBe("Error: boom");
+  });
+
+  it.each(["Received CLI command foo", "first line\nReceived CLI command foo"])(
+    "eval keeps a value that ends like a log line: %j",
+    (value) => {
+      expect(parseDevEvalOutput(`=> ${value}`)).toBe(value);
+      expect(parseDevEvalOutput(`${received("1")}\n=> ${value}`)).toBe(value);
+    },
+  );
+
+  it("eval skips what a plugin logged before the result", () => {
+    expect(parseDevEvalOutput("QuickAdd: (LOG) ready\n=> 42")).toBe(42);
+  });
+
+  it("fails with the raw output when only log lines arrive, without evaluating again", async () => {
+    let evaluations = 0;
+    const dev = stubDev((code) => {
+      evaluations += 1;
+      return received(code);
+    });
+
+    await expect(runEvalJson(dev, "mutate()")).rejects.toThrowError(
+      /did not contain the framed JSON result envelope. Raw output: Received CLI command/,
+    );
+    expect(evaluations).toBe(1);
+    expect(() => parseDevEvalOutput(received("mutate()"))).toThrowError(
+      /did not contain a result.*Raw output: Received CLI command/,
+    );
+    expect(() => parseDevEvalOutput("")).toThrowError(/did not contain a result/);
   });
 });
