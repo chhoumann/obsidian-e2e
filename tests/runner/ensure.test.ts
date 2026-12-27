@@ -109,6 +109,9 @@ function makeDeps(config: {
       rec.calls.push("trustVaultAndVerifyPlugin");
       return true;
     },
+    applyRunnerAppConfig: async () => {
+      rec.calls.push("applyRunnerAppConfig");
+    },
     stampInstanceMarkerAppVersion: async (instancePath, appVersion) => {
       rec.calls.push("stampInstanceMarkerAppVersion");
       rec.stampArgs.push([instancePath, appVersion]);
@@ -129,7 +132,11 @@ describe("ensureObsidianInstance waiting", () => {
     delete deps.trustVaultAndVerifyPlugin;
     const progress: string[] = [];
     const execFile = async (_file: string, args: readonly string[]) => ({
-      stdout: args.includes("eval") ? "=> false" : "",
+      stdout: args.some((arg) => arg.includes("saveConfig()"))
+        ? "=> true"
+        : args.includes("eval")
+          ? "=> false"
+          : "",
       stderr: "",
     });
     return {
@@ -229,6 +236,7 @@ describe("ensureObsidianInstance", () => {
       "waitForInstanceReady",
       "stampInstanceMarkerAppVersion",
       "trustVaultAndVerifyPlugin",
+      "applyRunnerAppConfig",
     ]);
     expect(rec.calls).not.toContain("reloadPlugin");
     expect(result.launched).toBe(true);
@@ -260,6 +268,7 @@ describe("ensureObsidianInstance", () => {
       "isInstanceReady",
       "reloadPlugin",
       "trustVaultAndVerifyPlugin",
+      "applyRunnerAppConfig",
     ]);
     // Reload strictly precedes verify so a rebuilt main.js takes effect.
     expect(rec.calls.indexOf("reloadPlugin")).toBeLessThan(

@@ -379,13 +379,21 @@ describe("trustVaultAndVerifyPlugin", () => {
   };
   const fast = { now: () => 0, sleep: async () => {}, timeoutMs: 5_000, intervalMs: 100 };
 
+  /** Like {@link makeExec}, past the save that comes first (see app-config.test.ts). */
+  function makeTrustExec(handler: (call: ExecCall) => ExecFileResult) {
+    const { execFile, calls } = makeExec(handler);
+    const answerSave: ExecFileFn = async (file, args, options) =>
+      args[2]?.includes("saveConfig()") ? ok("=> true") : execFile(file, args, options);
+    return { calls, execFile: answerSave };
+  }
+
   test("disables Restricted Mode then confirms an eval probe (=> true)", async () => {
     const evalProbe: ReadyProbe = {
       kind: "eval",
       code: 'Boolean(app.plugins.plugins["quickadd"])',
       match: "=> true",
     };
-    const { execFile, calls } = makeExec((call) =>
+    const { execFile, calls } = makeTrustExec((call) =>
       call.args.includes("plugins:restrict") ? ok("") : ok("Boolean(...) => true"),
     );
 
@@ -406,7 +414,7 @@ describe("trustVaultAndVerifyPlugin", () => {
       args: ["quickadd:list"],
       match: '"ok":true',
     };
-    const { execFile, calls } = makeExec((call) =>
+    const { execFile, calls } = makeTrustExec((call) =>
       call.args.includes("plugins:restrict") ? ok("") : ok('{"ok":true}'),
     );
 
@@ -420,7 +428,7 @@ describe("trustVaultAndVerifyPlugin", () => {
     const probe: ReadyProbe = { kind: "command", args: ["quickadd:list"], match: '"ok":true' };
     // The last reply echoes the expression, as some CLI builds do.
     const reloadReplies = ['Error: Command "eval" not found.', "=> false", "cond => true"];
-    const { execFile, calls } = makeExec((call) => {
+    const { execFile, calls } = makeTrustExec((call) => {
       if (call.args.includes("plugins:restrict")) {
         return ok("Restricted mode disabled. Reloading...");
       }
@@ -441,7 +449,7 @@ describe("trustVaultAndVerifyPlugin", () => {
   test("throws after the deadline when the probe never matches", async () => {
     let clock = 0;
     const probe: ReadyProbe = { kind: "eval", code: "x", match: "=> true" };
-    const { execFile } = makeExec((call) =>
+    const { execFile } = makeTrustExec((call) =>
       call.args.includes("plugins:restrict") ? ok("") : ok("=> false"),
     );
 
@@ -462,7 +470,7 @@ describe("trustVaultAndVerifyPlugin", () => {
     let clock = 0;
     const probeTimeouts: Array<number | undefined> = [];
     const probe: ReadyProbe = { kind: "eval", code: "x", match: "=> true" };
-    const { execFile } = makeExec((call) => {
+    const { execFile } = makeTrustExec((call) => {
       if (call.args.includes("plugins:restrict")) {
         clock += 600;
         return ok("");

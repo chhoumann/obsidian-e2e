@@ -21,6 +21,7 @@ import type { CommandTransport } from "../core/types";
 import { waitForValue } from "../core/wait";
 import { privateHomeEnv } from "../env/resolve-env";
 import { withLinkHandler, writeLinkHandler } from "./link-handler";
+import { ENFORCED_APP_CONFIG } from "./provision";
 import { ensureSecureDir } from "./security";
 import type { ReadyProbe } from "./types";
 
@@ -512,6 +513,63 @@ async function waitForRenderer(
   );
 }
 
+/** Run `code` in the app once and throw what it answered unless that is `true`. */
+async function evalExpectingTrue(
+  target: VaultExecTarget,
+  code: string,
+  failure: string,
+  deps: ObsidianExecDependencies | undefined,
+  timeout: number | undefined,
+): Promise<void> {
+  const { stdout } = await execObsidian(
+    target,
+    [`vault=${target.vaultName}`, "eval", `code=${code}`],
+    deps,
+    { timeout },
+  );
+  if (!stdout.trim().endsWith("=> true")) {
+    throw new Error(`${failure}. Last result: ${stdout.trim()}`);
+  }
+}
+
+// Obsidian rewrites its config files 0.5 to 1 s after every boot, and empties each
+// file before it writes. A renderer reload in between leaves an empty app.json, which
+// the next boot takes for "no settings". On a busy CPU, Restricted Mode is turned off
+// right around then. The vault adapter runs file operations in order, so a new
+// saveConfig() also waits for a save that is already running.
+const SAVE_CONFIG_BEFORE_RELOAD_CODE =
+  "(async()=>{if(app.plugins.isEnabled())return true;" +
+  "app.vault.requestSaveConfig.cancel();await app.vault.saveConfig();" +
+  "await app.internalPlugins.requestSaveConfig.run();return true})()";
+
+// setConfig() only requests a save when the running app has another value, and
+// writes swallow their errors, so read back what reached the disk.
+const APPLY_APP_CONFIG_CODE =
+  `(async()=>{const required=Object.entries(${JSON.stringify(ENFORCED_APP_CONFIG)});` +
+  "for(const [key,value] of required)app.vault.setConfig(key,value);" +
+  "await app.vault.requestSaveConfig.run();" +
+  'const saved=await app.vault.readConfigJson("app");' +
+  "const wrong=required.filter(([key,value])=>saved?.[key]!==value);" +
+  'return wrong.length===0||"still wrong: "+wrong.map(([key])=>key).join(", ")})()';
+
+/**
+ * Make the running app use the settings the runner needs and save them, or throw.
+ * The app.json written before launch is no proof: Obsidian may have replaced it.
+ */
+export async function applyRunnerAppConfig(
+  target: InstanceReadyTarget,
+  deps?: ObsidianExecDependencies,
+): Promise<void> {
+  await evalExpectingTrue(
+    target,
+    APPLY_APP_CONFIG_CODE,
+    "Obsidian did not save the settings the runner needs to " +
+      path.join(target.vaultPath, ".obsidian", "app.json"),
+    deps,
+    deps?.timeoutMs,
+  );
+}
+
 /**
  * Disable Restricted Mode, then poll the configured readiness probe until its
  * output contains `probe.match`. Turning Restricted Mode off on a fresh profile
@@ -530,6 +588,13 @@ export async function trustVaultAndVerifyPlugin(
   const deadline = now() + (deps?.timeoutMs ?? Infinity);
   const remainingBudget = () => Math.max(0, deadline - now());
 
+  await evalExpectingTrue(
+    target,
+    SAVE_CONFIG_BEFORE_RELOAD_CODE,
+    `Obsidian did not save its settings before reloading ${target.vaultName}`,
+    deps,
+    remainingBudget(),
+  );
   const restrictSentAt = Date.now();
   const restrict = await execObsidian(
     target,
