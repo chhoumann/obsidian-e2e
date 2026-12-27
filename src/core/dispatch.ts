@@ -163,8 +163,9 @@ export function buildDispatchShimCode(installId: string): string {
     "(()=>{",
     `const existing=globalThis.${DISPATCH_REGISTRY};`,
     // An app kept open across an upgrade can hold a shim that cannot answer polls,
-    // keep eval output quiet, or hold a reply until the command settles. Wrapping
-    // it keeps its own dispatches working.
+    // keep eval output quiet, or hold a reply until the command settles. Wrap it.
+    // A command it is still running finishes, and runs once, but the client that
+    // sent it reports `context-reset` if it polls: this shim does not know the nonce.
     "if(existing?.holds){return {installId:existing.installId};}",
     "const appHandleCli=window.handleCli;",
     "if(typeof appHandleCli!=='function'){return {installId:null};}",
