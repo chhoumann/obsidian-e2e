@@ -3,6 +3,7 @@ import { createDispatchState } from "../core/dispatch";
 import { ObsidianCommandTimeoutError } from "../core/errors";
 import type { ObsidianExecDependencies } from "./launch";
 import {
+  applyRunnerAppConfig as realApplyRunnerAppConfig,
   InstanceTimeoutError,
   isInstanceReady as realIsInstanceReady,
   launchObsidianInstance as realLaunchObsidianInstance,
@@ -46,6 +47,7 @@ export interface EnsureDependencies {
   waitForInstanceReady?: typeof realWaitForInstanceReady;
   reloadPlugin?: typeof realReloadPlugin;
   trustVaultAndVerifyPlugin?: typeof realTrustVaultAndVerifyPlugin;
+  applyRunnerAppConfig?: typeof realApplyRunnerAppConfig;
   stampInstanceMarkerAppVersion?: typeof realStampInstanceMarkerAppVersion;
   /** Human progress output; defaults to a no-op so the orchestration stays quiet under test. */
   log?: (message: string) => void;
@@ -75,11 +77,12 @@ export interface EnsureResult {
 /**
  * Bring a worktree-isolated Obsidian instance up to a verified state: provision
  * the vault, prepare the private profile, guard the app version, then either
- * reuse-and-reload a warm instance or launch a fresh one, and finally verify the
- * plugin is live. Mutates `options.userDataPath` once (from the profile prep) so
- * no later caller can forget it. Reads the previous marker BEFORE prepare rewrites
- * it, so the reuse guard can compare the running instance's launch-time app
- * version against the version we just resolved.
+ * reuse-and-reload a warm instance or launch a fresh one, and finally verify that
+ * the plugin is live and the app uses the runner's settings. Mutates
+ * `options.userDataPath` once (from the profile prep) so no later caller can
+ * forget it. Reads the previous marker BEFORE prepare rewrites it, so the reuse
+ * guard can compare the running instance's launch-time app version against the
+ * version we just resolved.
  * An `exec.timeoutMs` that runs out rejects with {@link InstanceTimeoutError}.
  */
 export async function ensureObsidianInstance(
@@ -150,6 +153,7 @@ async function bringUp(
   const waitForInstanceReady = deps.waitForInstanceReady ?? realWaitForInstanceReady;
   const reloadPlugin = deps.reloadPlugin ?? realReloadPlugin;
   const trustVaultAndVerifyPlugin = deps.trustVaultAndVerifyPlugin ?? realTrustVaultAndVerifyPlugin;
+  const applyRunnerAppConfig = deps.applyRunnerAppConfig ?? realApplyRunnerAppConfig;
   const stampInstanceMarkerAppVersion =
     deps.stampInstanceMarkerAppVersion ?? realStampInstanceMarkerAppVersion;
   const log = deps.log ?? (() => {});
@@ -248,6 +252,8 @@ async function bringUp(
 
   waitFor(plugin);
   await trustVaultAndVerifyPlugin(readyTarget, config.readyProbe, exec);
+  waitFor(`Obsidian to save its settings in ${vaultName}`);
+  await applyRunnerAppConfig(readyTarget, exec);
 
   return {
     provision,

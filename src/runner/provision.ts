@@ -178,7 +178,7 @@ export function provisionShellExports(
  * - `trashOption: "local"` - the default ("system") sends UI-driven deletes
  *   to the OS trash, leaking disposable test state outside the vault.
  */
-const ENFORCED_APP_CONFIG = {
+export const ENFORCED_APP_CONFIG = {
   settingsPopoutWindow: false,
   spellcheck: false,
   trashOption: "local",
