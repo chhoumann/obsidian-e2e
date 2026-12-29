@@ -31,7 +31,7 @@ function registryEntries(): Record<string, { state: string }> {
   >;
 }
 
-type CommandBehavior = "drop-reply" | "fail-undelivered" | undefined;
+type CommandBehavior = "drop-reply" | "fail-connect" | "lose-request" | undefined;
 
 interface EmulatedCommand {
   behavior: CommandBehavior;
@@ -44,8 +44,8 @@ interface EmulatedCommand {
  * Emulates the in-app side of the protocol by actually executing the generated
  * eval code in this process, so kickoff/poll/cleanup operate on a real
  * `globalThis` registry. `drop-reply` executes the command and then throws
- * (delivered, reply lost); `fail-undelivered` throws the CLI connect failure
- * without executing.
+ * (delivered, reply lost); `lose-request` throws the same without executing;
+ * `fail-connect` throws the CLI's failure to connect to the app.
  */
 function createInAppEmulator(
   onCommand: (command: Omit<EmulatedCommand, "behavior">) => CommandBehavior = () => undefined,
@@ -57,7 +57,11 @@ function createInAppEmulator(
       const behavior = onCommand(command);
       commands.push({ ...command, behavior });
 
-      if (behavior === "fail-undelivered") {
+      if (behavior === "lose-request") {
+        throw new ObsidianCommandTimeoutError("obsidian", ["eval"], 10);
+      }
+
+      if (behavior === "fail-connect") {
         throw new ObsidianCommandError("Obsidian command failed with exit code 1: obsidian eval", {
           argv: ["eval"],
           command: "obsidian",
@@ -244,24 +248,26 @@ describe("runEvalJsonAsync", () => {
     delete (globalThis as Record<string, unknown>).__runs;
   });
 
-  it("reports 'ambiguous-delivery' with the connect failure as cause when the CLI never connects", async () => {
-    (globalThis as Record<string, unknown>).__runs = 0;
-    const { dev } = createInAppEmulator(() => "fail-undelivered");
+  it.each([
+    ["before the kickoff", 0],
+    ["while the operation runs", 2],
+  ])(
+    "fails with reason 'app-exited' at the first poll that cannot connect when Obsidian ends %s",
+    async (_name, lastServed) => {
+      const { commands, dev } = createInAppEmulator(({ index }) =>
+        index >= lastServed ? "fail-connect" : undefined,
+      );
 
-    const error = await runEvalJsonAsync(dev, "globalThis.__runs++", { timeoutMs: 350 }).catch(
-      (thrown) => thrown,
-    );
+      const error = await runEvalJsonAsync(dev, "new Promise(() => {})", {
+        timeoutMs: 1_000,
+      }).catch((thrown) => thrown);
 
-    expect(error).toBeInstanceOf(DevEvalAsyncError);
-    expect((error as DevEvalAsyncError).reason).toBe("ambiguous-delivery");
-    expect((error as DevEvalAsyncError).message).toContain(
-      "kickoff command failed or its reply was lost",
-    );
-    expect((error as DevEvalAsyncError).causeError).toBeInstanceOf(ObsidianCommandError);
-    // The kickoff is never resent, so the code cannot have run.
-    expect((globalThis as Record<string, unknown>).__runs).toBe(0);
-    delete (globalThis as Record<string, unknown>).__runs;
-  });
+      expect(error).toBeInstanceOf(DevEvalAsyncError);
+      expect((error as DevEvalAsyncError).reason).toBe("app-exited");
+      expect((error as DevEvalAsyncError).causeError).toBeInstanceOf(ObsidianCommandError);
+      expect(commands).toHaveLength(Math.max(lastServed + 1, 2));
+    },
+  );
 
   it("parses kickoff and poll replies surrounded by plugin log noise", async () => {
     const emulator = createInAppEmulator();
@@ -322,7 +328,7 @@ describe("runEvalJsonAsync poll timing", () => {
 
   it("waits 100 ms after a failed poll even when earlier polls showed the operation pending", async () => {
     const { times } = await pollTimes("new Promise(() => {})", 450, (index) =>
-      index > 2 ? "fail-undelivered" : undefined,
+      index > 2 ? "lose-request" : undefined,
     );
 
     // The polls at 0 and 1 ms succeed; the one at 3 ms is the first to fail.
@@ -330,10 +336,10 @@ describe("runEvalJsonAsync poll timing", () => {
   });
 
   it.each([
-    ["the kickoff and every poll fail", (): CommandBehavior => "fail-undelivered"],
+    ["the kickoff and every poll fail", (): CommandBehavior => "lose-request"],
     [
       "polls fail after a confirmed kickoff",
-      (index: number): CommandBehavior => (index > 0 ? "fail-undelivered" : undefined),
+      (index: number): CommandBehavior => (index > 0 ? "lose-request" : undefined),
     ],
   ])("waits 100 ms between polls when %s", async (_name, behavior) => {
     const { times } = await pollTimes("new Promise(() => {})", 450, behavior);

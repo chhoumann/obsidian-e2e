@@ -40,6 +40,12 @@ export class ObsidianCommandError extends Error {
     this.result = result;
   }
 }
+
+/** Obsidian, or the private display it runs on, ended. */
+export class InstanceLostError extends Error {
+  override name = "InstanceLostError";
+}
+
 /**
  * The spawned CLI process exceeded its time budget and was killed. The command
  * may still have been delivered to (and executed by) the running app - only the
@@ -64,6 +70,8 @@ export class ObsidianCommandTimeoutError extends Error {
  * reason names a distinct, observed transport state instead of a generic
  * timeout:
  *
+ * - `app-exited`: Obsidian no longer accepts commands, because it exited or
+ *   crashed or lost its display. Whether the operation finished is unknowable.
  * - `ambiguous-delivery`: the kickoff command failed or its reply was lost,
  *   and no in-app record of the operation appeared before the deadline. It may
  *   or may not have started; the kickoff is never resent (there is no
@@ -74,7 +82,11 @@ export class ObsidianCommandTimeoutError extends Error {
  * - `still-pending`: the operation is confirmed running but its promise has not
  *   settled within the deadline. It may still complete in-app afterwards.
  */
-export type DevEvalAsyncFailureReason = "ambiguous-delivery" | "context-reset" | "still-pending";
+export type DevEvalAsyncFailureReason =
+  | "ambiguous-delivery"
+  | "app-exited"
+  | "context-reset"
+  | "still-pending";
 
 export class DevEvalAsyncError extends Error {
   readonly causeError?: unknown;
@@ -101,6 +113,9 @@ export class DevEvalAsyncError extends Error {
  * dispatch that was never sent (the shim could not be installed) is *provably*
  * unexecuted, and callers may safely retry:
  *
+ * - `app-exited`: Obsidian stopped accepting commands while the command was in
+ *   flight, because it exited or crashed or lost its display. Whether the
+ *   command finished is unknowable.
  * - `ambiguous-delivery`: no dispatch attempt was acknowledged and no in-app
  *   record appeared before the deadline. The command may or may not have
  *   started; the nonce was never re-dispatched, so it cannot have run twice.
@@ -115,6 +130,7 @@ export class DevEvalAsyncError extends Error {
  */
 export type ObsidianCommandDispatchFailureReason =
   | "ambiguous-delivery"
+  | "app-exited"
   | "context-reset"
   | "still-pending"
   | "undelivered";

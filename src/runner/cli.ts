@@ -3,8 +3,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { deadlineSignal } from "../core/deadline";
-import { commandErrorMessage } from "../core/errors";
-import { DisplayLostError } from "../core/xvfb";
+import { commandErrorMessage, InstanceLostError } from "../core/errors";
 import { privateHomeEnv } from "../env/resolve-env";
 import {
   parseArgs,
@@ -487,8 +486,8 @@ async function bringUpInstance(
       progress: (message) => emit(err, message),
     });
   } catch (error) {
-    const displayLost = error instanceof DisplayLostError;
-    if (displayLost || error instanceof InstanceTimeoutError) {
+    const instanceLost = error instanceof InstanceLostError;
+    if (instanceLost || error instanceof InstanceTimeoutError) {
       const stopInstance = deps.stopInstance ?? realStopInstance;
       // Exits in under 0.5 s even with a frozen renderer; past the caller's
       // limit, one that ignores SIGTERM must not hold the command open.
@@ -496,7 +495,7 @@ async function bringUpInstance(
         graceMs: 3_000,
         profileRoot: options.profileRoot,
         // The error points to the logs in there.
-        ...(displayLost && { removeDir: async () => {} }),
+        ...(instanceLost && { removeDir: async () => {} }),
       });
     }
     throw error;

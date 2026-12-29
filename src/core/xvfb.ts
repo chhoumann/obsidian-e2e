@@ -5,7 +5,7 @@ import path from "node:path";
 import type { Readable } from "node:stream";
 
 import { untilAborted } from "./deadline";
-import { errorHasCode } from "./errors";
+import { errorHasCode, InstanceLostError } from "./errors";
 
 export const AUTH_FILE = "Xauthority";
 const LOG_FILE = "xvfb.log";
@@ -21,14 +21,13 @@ export interface PrivateDisplay {
   pid: number;
   /** `DISPLAY` and `XAUTHORITY` for the display's clients. */
   env: { DISPLAY: string; XAUTHORITY: string };
-  /** Aborts with a {@link DisplayLostError} when the server ends. */
+  /** Aborts with a {@link InstanceLostError} when the server ends. */
   lost: AbortSignal;
   stop: () => void;
 }
 
-/** The private Xvfb display of a launched Obsidian ended. */
-export class DisplayLostError extends Error {
-  override name = "DisplayLostError";
+export function describeExit(code: number | null, signal: NodeJS.Signals | null): string {
+  return signal ? `was killed by ${signal}` : `exited with code ${code}`;
 }
 
 /**
@@ -66,10 +65,10 @@ export async function startXvfb(
       );
     });
     child.once("exit", (code, killedBy) => {
-      const how = killedBy ? `was killed by ${killedBy}` : `exited with code ${code}`;
+      const how = describeExit(code, killedBy);
       if (display) {
         lost.abort(
-          new DisplayLostError(`Lost the private display ${display}: Xvfb ${how}. Logs: ${dir}`),
+          new InstanceLostError(`Lost the private display ${display}: Xvfb ${how}. Logs: ${dir}`),
         );
       } else {
         reject(new Error(`Xvfb ${how} before it opened a display. Logs: ${dir}`));

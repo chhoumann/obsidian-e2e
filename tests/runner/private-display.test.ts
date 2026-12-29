@@ -41,6 +41,46 @@ function launchTarget(profileRoot: string, id: string, obsidianApp: string): Lau
   };
 }
 
+/** `obsidian-e2e start`, without the steps that need a real plugin and app. */
+function startInstance({
+  app,
+  env,
+  profileRoot,
+  worktree,
+}: {
+  app: string;
+  env: NodeJS.ProcessEnv;
+  profileRoot: string;
+  worktree: string;
+}): Promise<number> {
+  return runObsidianE2ECli(
+    ["start", "--profile-root", profileRoot, "--obsidian-app", app, "--timeout", "8000"],
+    {
+      cwd: worktree,
+      env,
+      stdout: () => {},
+      stderr: () => {},
+      loadRunnerConfig: async () => resolveRunnerConfig({ pluginId: "demo" }),
+      ensureObsidianInstance: (options, config, deps) =>
+        ensureObsidianInstance(options, config, {
+          ...deps,
+          provisionVault: async ({ vaultName, vaultPath, worktreePath }) => ({
+            pluginPath: "",
+            vaultName,
+            vaultPath,
+            worktreePath,
+          }),
+          assertObsidianMeetsMinAppVersion: async () => ({
+            appVersion: "1.13.0",
+            installerVersion: null,
+            minAppVersion: "1.0.0",
+          }),
+        }),
+      exec: { platform: "linux" },
+    },
+  );
+}
+
 describe("private display", () => {
   test("two starts at the same moment get their own display, and stopping one leaves the other", async () => {
     const { app, displays, isRunning, launches, path: PATH } = await installXvfbStandIns();
@@ -111,6 +151,28 @@ describe("private display", () => {
     expect(await displays()).toEqual([]);
   });
 
+  test("a start on a dead DISPLAY fails when Obsidian exits, and names the display", async () => {
+    const { app, displays, path: PATH } = await installXvfbStandIns({ exitCode: 1 });
+    const profileRoot = await createProfileRoot();
+    const worktree = await createTempDir(tempDirectories, "display-dead-");
+
+    const start = startInstance({
+      app,
+      env: { ...process.env, DISPLAY: ":7", PATH },
+      profileRoot,
+      worktree,
+    });
+
+    await expect(start).rejects.toThrow(
+      /^Obsidian exited with code 1 while starting on the display :7\. Check that DISPLAY names a running X server .+ Logs: /,
+    );
+    const [instance] = await fs.readdir(profileRoot);
+    await expect(
+      fs.access(path.join(profileRoot, instance!, "obsidian.log")),
+    ).resolves.toBeUndefined();
+    expect(await displays()).toEqual([]);
+  }, 15_000);
+
   test("without Xvfb the start says what to install", async () => {
     const { app } = await installXvfbStandIns();
     const target = launchTarget(await createProfileRoot(), "a", app);
@@ -143,32 +205,12 @@ describe("private display", () => {
     const { app, displays, isRunning, launches, path: PATH } = await installXvfbStandIns();
     const profileRoot = await createProfileRoot();
     const worktree = await createTempDir(tempDirectories, "display-lost-");
-    const start = runObsidianE2ECli(
-      ["start", "--profile-root", profileRoot, "--obsidian-app", app, "--timeout", "8000"],
-      {
-        cwd: worktree,
-        env: { ...process.env, DISPLAY: "", PATH },
-        stdout: () => {},
-        stderr: () => {},
-        loadRunnerConfig: async () => resolveRunnerConfig({ pluginId: "demo" }),
-        ensureObsidianInstance: (options, config, deps) =>
-          ensureObsidianInstance(options, config, {
-            ...deps,
-            provisionVault: async ({ vaultName, vaultPath, worktreePath }) => ({
-              pluginPath: "",
-              vaultName,
-              vaultPath,
-              worktreePath,
-            }),
-            assertObsidianMeetsMinAppVersion: async () => ({
-              appVersion: "1.13.0",
-              installerVersion: null,
-              minAppVersion: "1.0.0",
-            }),
-          }),
-        exec: { platform: "linux" },
-      },
-    );
+    const start = startInstance({
+      app,
+      env: { ...process.env, DISPLAY: "", PATH },
+      profileRoot,
+      worktree,
+    });
     start.catch(() => {});
     const launch = await vi.waitUntil(async () => (await launches())[0], WAIT);
 
