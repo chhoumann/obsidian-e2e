@@ -49,7 +49,10 @@ export interface RecordingResult extends MediaInfo {
   backend: "x11" | "screencast";
   /** Why `auto` fell back to screencast, when it did. */
   backendNote?: string;
-  /** Wall-clock seconds between start and stop; the video duration must match it. */
+  /**
+   * Wall-clock seconds between start (x11: the first grabbed frame) and stop;
+   * the video duration must match it.
+   */
   wallSeconds: number;
   /** Frames captured: distinct page frames (screencast) or grabbed frames (x11). */
   capturedFrames: number;
@@ -382,6 +385,11 @@ async function startX11Capture(
       "2",
       "-crf",
       "12",
+      // x11grab stamps each frame with the wall clock. Keep those timestamps, to
+      // the millisecond, so the file says when its first frame was grabbed.
+      "-copyts",
+      "-enc_time_base",
+      "1:1000",
       file,
     ],
     {
@@ -395,7 +403,6 @@ async function startX11Capture(
   );
   let stderr = "";
   const progress: Record<string, string> = {};
-  let firstFrameAt: number | undefined;
   let onFirstFrame: () => void = () => {};
   const firstFrame = new Promise<void>((resolve) => {
     onFirstFrame = resolve;
@@ -414,11 +421,7 @@ async function startX11Capture(
       const eq = line.indexOf("=");
       if (eq > 0) progress[line.slice(0, eq)] = line.slice(eq + 1).trim();
     }
-    if (firstFrameAt === undefined && Number(progress.frame) >= 1) {
-      // Progress lags the first grab by up to one stats period; back-date it.
-      firstFrameAt = Date.now() / 1000 - Math.min(0.1, Number(progress.frame) / fps);
-      onFirstFrame();
-    }
+    if (Number(progress.frame) >= 1) onFirstFrame();
   });
   const exited = new Promise<number | null>((resolve) => {
     child.on("close", (code) => resolve(code));
@@ -467,9 +470,37 @@ async function startX11Capture(
           `x11grab failed (exit ${code}): ${stderr.trim() || "the grab process died during the take"}`,
         );
       }
+      // The first packet, because ffmpeg's own `start_time` is missing when there
+      // are only a few frames. The input is shifted by hand for the same reason.
+      const startSeconds = Number(
+        await runTool(
+          "ffprobe",
+          [
+            "-v",
+            "error",
+            "-read_intervals",
+            "%+#1",
+            "-show_entries",
+            "packet=pts_time",
+            "-of",
+            "default=nw=1:nk=1",
+            file,
+          ],
+          signal,
+        ),
+      );
       return {
-        sourceArgs: ["-i", file],
-        startSeconds: firstFrameAt!,
+        // ffmpeg keeps grabbing until it notices the "q", so cut at the stop time.
+        sourceArgs: [
+          "-copyts",
+          "-itsoffset",
+          String(-startSeconds),
+          "-i",
+          file,
+          "-t",
+          (stopSeconds - startSeconds).toFixed(4),
+        ],
+        startSeconds,
         stopSeconds,
         stats: {
           capturedFrames: Number(progress.frame ?? 0),

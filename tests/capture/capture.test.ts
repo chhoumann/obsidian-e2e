@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 
-import { afterEach, describe, expect, test, vi } from "vite-plus/test";
+import { afterEach, describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 
 import { parseCaptureArgs, runCaptureCli } from "../../src/capture/cli";
 import {
@@ -24,6 +24,7 @@ import { buildConcatList, encoderArgs, startRecording } from "../../src/capture/
 import { CdpClient, type CdpSocket } from "../../src/runner/android/cdp";
 import { linuxCliSocket, waylandSocket } from "../helpers/cli-socket";
 import { cleanupTempDirectories, createTempDir } from "../helpers/create-temp-dir";
+import { installX11GrabStandIn } from "../helpers/fake-x11grab";
 import { installXvfbStandIns } from "../helpers/fake-xvfb";
 
 const tempDirectories: string[] = [];
@@ -696,6 +697,31 @@ describe("capture record", () => {
     const result = await recording.stop();
     expect(Math.abs(result.durationSeconds! - result.wallSeconds)).toBeLessThan(0.2);
   }, 20_000);
+
+  test.each([
+    { name: "a late first progress report", fps: 30, reportDelayMs: 400, stopDelayMs: 0 },
+    { name: "frames grabbed after stop", fps: 30, reportDelayMs: 0, stopDelayMs: 400 },
+    { name: "having only a few frames", fps: 5, reportDelayMs: 0, stopDelayMs: 0 },
+  ])("an x11 take encodes to its wall-clock length despite $name", async ({ fps, ...delays }) => {
+    vi.stubEnv("PATH", await installX11GrabStandIn(delays));
+    onTestFinished(() => void vi.unstubAllEnvs());
+    const fake = await fakeClient(() =>
+      value({
+        display: ":0",
+        dedicated: true,
+        region: { x: 0, y: 0, width: 64, height: 64 },
+      }),
+    );
+    const output = path.join(await createTempDir(tempDirectories, "capture-rec-"), "take.mp4");
+    const recording = await startRecording(fake.client, output, { backend: "x11", fps });
+    await new Promise((r) => setTimeout(r, 500));
+    const result = await recording.stop();
+    // Both ends of the video round to whole frames.
+    const rounding = 1.5 / fps;
+    expect(Math.abs(result.durationSeconds! - result.wallSeconds)).toBeLessThan(rounding);
+    // The first grab came before the report. A later start would cut the video's end.
+    expect(result.durationSeconds).toBeGreaterThan((delays.reportDelayMs + 500) / 1000 - rounding);
+  });
 
   test("only webm/mp4 outputs are accepted", () => {
     expect(encoderArgs("x.webm", 10)).toContain("libvpx-vp9");
