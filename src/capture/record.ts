@@ -50,8 +50,8 @@ export interface RecordingResult extends MediaInfo {
   /** Why `auto` fell back to screencast, when it did. */
   backendNote?: string;
   /**
-   * Wall-clock seconds between start (x11: the first grabbed frame) and stop;
-   * the video duration must match it.
+   * Wall-clock seconds between start and stop; the video duration must match
+   * it. An x11 take runs from its first grab to the one with the final state.
    */
   wallSeconds: number;
   /** Frames captured: distinct page frames (screencast) or grabbed frames (x11). */
@@ -62,8 +62,9 @@ export interface RecordingResult extends MediaInfo {
    * (fine) or starvation (review the contact sheet).
    */
   maxFrameGapSeconds?: number;
-  /** x11 only: frames ffmpeg dropped/duplicated to hold the rate (0 = kept up). */
+  /** x11 only: video frames without a grab of their own (0 = kept up). */
   droppedFrames?: number;
+  /** x11 only: frames ffmpeg duplicated to hold the rate. */
   duplicatedFrames?: number;
 }
 
@@ -345,7 +346,17 @@ export async function detectX11Target(client: CdpClient): Promise<X11Target | { 
   );
 }
 
+/**
+ * Resolves once every change made so far is on the X display. Chromium shows a
+ * change by the third animation frame after it: measured at 25 to 60 fps, where
+ * two frames were too early in 51 of 120 cases and three in none. A hidden
+ * window gets no frames, and `stop()` rejects its take afterwards.
+ */
+const ON_SCREEN =
+  "document.hidden || new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done))))";
+
 async function startX11Capture(
+  client: CdpClient,
   target: X11Target,
   dir: string,
   fps: number,
@@ -386,7 +397,7 @@ async function startX11Capture(
       "-crf",
       "12",
       // x11grab stamps each frame with the wall clock. Keep those timestamps, to
-      // the millisecond, so the file says when its first frame was grabbed.
+      // the millisecond, so the file says when each frame was grabbed.
       "-copyts",
       "-enc_time_base",
       "1:1000",
@@ -455,7 +466,10 @@ async function startX11Capture(
       await exited;
     },
     async finish(signal) {
-      const stopSeconds = Date.now() / 1000;
+      // The first grab after the last change is on screen ends the take.
+      await abortable(evaluate(client, ON_SCREEN, signal), signal);
+      const stopMs = Date.now();
+      await abortable(sleep(1000 / fps), signal);
       child.stdin.end("q");
       const kill = () => child.kill("SIGKILL");
 
@@ -470,41 +484,35 @@ async function startX11Capture(
           `x11grab failed (exit ${code}): ${stderr.trim() || "the grab process died during the take"}`,
         );
       }
-      // The first packet, because ffmpeg's own `start_time` is missing when there
-      // are only a few frames. The input is shifted by hand for the same reason.
-      const startSeconds = Number(
-        await runTool(
-          "ffprobe",
-          [
-            "-v",
-            "error",
-            "-read_intervals",
-            "%+#1",
-            "-show_entries",
-            "packet=pts_time",
-            "-of",
-            "default=nw=1:nk=1",
-            file,
-          ],
-          signal,
-        ),
+      const packets = await runTool(
+        "ffprobe",
+        ["-v", "error", "-show_entries", "packet=pts", "-of", "default=nw=1:nk=1", file],
+        signal,
       );
+      const grabsMs = packets.trim().split("\n").map(Number);
+      const startMs = grabsMs[0]!;
+      const endMs = grabsMs.find((ms) => ms >= stopMs) ?? stopMs;
+      // Rounds like the encoder's `fps` filter.
+      const videoFrame = (ms: number) => Math.round(((ms - startMs) * fps) / 1000);
+      const frames = videoFrame(endMs) + 1;
+      const grabbed = new Set(grabsMs.map(videoFrame).filter((frame) => frame < frames));
       return {
-        // ffmpeg keeps grabbing until it notices the "q", so cut at the stop time.
+        // Shift the input by hand: ffmpeg's own `start_time` is missing when
+        // there are only a few frames.
         sourceArgs: [
           "-copyts",
           "-itsoffset",
-          String(-startSeconds),
+          String(-startMs / 1000),
           "-i",
           file,
-          "-t",
-          (stopSeconds - startSeconds).toFixed(4),
+          "-frames:v",
+          String(frames),
         ],
-        startSeconds,
-        stopSeconds,
+        startSeconds: startMs / 1000,
+        stopSeconds: endMs / 1000,
         stats: {
-          capturedFrames: Number(progress.frame ?? 0),
-          droppedFrames: Number(progress.drop_frames ?? 0),
+          capturedFrames: grabbed.size,
+          droppedFrames: frames - grabbed.size,
           duplicatedFrames: Number(progress.dup_frames ?? 0),
         },
       };
@@ -574,7 +582,7 @@ export async function startRecording(
     capture = await (async () => {
       if (x11) {
         try {
-          return await startX11Capture(x11, dir, fps, options.signal);
+          return await startX11Capture(client, x11, dir, fps, options.signal);
         } catch (error) {
           if (requested === "x11" || options.signal?.aborted) throw error;
           backend = "screencast";
