@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 
-import { afterEach, describe, expect, test, vi } from "vite-plus/test";
+import { afterEach, describe, expect, onTestFinished, test, vi } from "vite-plus/test";
 
 import { parseCaptureArgs, runCaptureCli } from "../../src/capture/cli";
 import {
@@ -24,6 +25,7 @@ import { buildConcatList, encoderArgs, startRecording } from "../../src/capture/
 import { CdpClient, type CdpSocket } from "../../src/runner/android/cdp";
 import { linuxCliSocket, waylandSocket } from "../helpers/cli-socket";
 import { cleanupTempDirectories, createTempDir } from "../helpers/create-temp-dir";
+import { installX11GrabStandIn } from "../helpers/fake-x11grab";
 import { installXvfbStandIns } from "../helpers/fake-xvfb";
 
 const tempDirectories: string[] = [];
@@ -696,6 +698,111 @@ describe("capture record", () => {
     const result = await recording.stop();
     expect(Math.abs(result.durationSeconds! - result.wallSeconds)).toBeLessThan(0.2);
   }, 20_000);
+
+  /** Start an x11 take of a made-up display that turns white with the next animation frame. */
+  async function startX11Take(
+    fps: number,
+    grab?: Parameters<typeof installX11GrabStandIn>[0],
+    animationFrames: Record<string, unknown> = value(true),
+  ) {
+    const display = await installX11GrabStandIn(grab);
+    vi.stubEnv("PATH", display.path);
+    onTestFinished(() => void vi.unstubAllEnvs());
+    const region = { x: 0, y: 0, width: 64, height: 64 };
+    const fake = await fakeClient((_, params) => {
+      if (expr(params).includes("requestAnimationFrame")) {
+        display.turnWhite();
+        return animationFrames;
+      }
+      return value({ display: ":0", dedicated: true, region });
+    });
+    const output = path.join(await createTempDir(tempDirectories, "capture-rec-"), "take.webm");
+    const recording = await startRecording(fake.client, output, { backend: "x11", fps });
+    return { output, recording, sent: fake.sent };
+  }
+
+  test.each([
+    { name: "a late first progress report", fps: 30, reportDelayMs: 400 },
+    { name: "frames grabbed after stop", fps: 30, stopDelayMs: 400 },
+    { name: "having only a few frames", fps: 5 },
+  ])("an x11 take encodes to its wall-clock length despite $name", async ({ fps, ...grab }) => {
+    const { recording } = await startX11Take(fps, grab);
+    await new Promise((r) => setTimeout(r, 500));
+    const result = await recording.stop();
+    // The last grab is on screen for one more frame, and both ends round.
+    const rounding = 2 / fps;
+    expect(Math.abs(result.durationSeconds! - result.wallSeconds)).toBeLessThan(rounding);
+    // The first grab came before the report. A later start would cut the video's end.
+    expect(result.durationSeconds).toBeGreaterThan(((grab.reportDelayMs ?? 0) + 500) / 1000);
+  });
+
+  test("an x11 take ends with the state of the screen at stop", async () => {
+    const fps = 5;
+    const { output, recording } = await startX11Take(fps);
+    // Stop a quarter frame after a grab, which is then still black.
+    const frame = (Date.now() / 1000) * fps;
+    await new Promise((r) => setTimeout(r, (1000 * (Math.ceil(frame) + 0.8 - frame)) / fps));
+    await recording.stop();
+    const luma = execFileSync("ffmpeg", [
+      "-v",
+      "error",
+      "-i",
+      output,
+      "-vf",
+      "scale=1:1,format=gray",
+      "-f",
+      "rawvideo",
+      "-",
+    ]);
+    expect([luma.at(0)! > 127, luma.at(-1)! > 127]).toEqual([false, true]);
+  });
+
+  test("an x11 take survives a page reload during stop", async () => {
+    const reloaded = { error: { message: "Inspected target navigated or closed" } };
+    const { recording } = await startX11Take(30, {}, reloaded);
+    await expect(recording.stop()).resolves.toMatchObject({ backend: "x11" });
+  });
+
+  test("an x11 stop waits for animation frames only while the window is visible", async () => {
+    const { recording, sent } = await startX11Take(30);
+    await recording.stop();
+    const wait = sent.map(({ params }) => expr(params)).find((e) => e.includes("AnimationFrame"))!;
+    const open = (hidden: boolean) => {
+      const document = Object.assign(new EventTarget(), { hidden });
+      const frames: Array<() => void> = [];
+      const requestAnimationFrame = (callback: () => void) => frames.push(callback);
+      const answer = runInNewContext(wait, { document, requestAnimationFrame }) as unknown;
+      return {
+        document,
+        nextFrame: () => frames.shift()!(),
+        answer: () =>
+          Promise.race([answer, new Promise((r) => setImmediate(() => r("still waiting")))]),
+      };
+    };
+
+    const hiddenMeanwhile = open(false);
+    hiddenMeanwhile.nextFrame();
+    hiddenMeanwhile.document.dispatchEvent(new Event("visibilitychange"));
+    expect(await hiddenMeanwhile.answer()).toBe(true);
+
+    const visible = open(false);
+    visible.nextFrame();
+    visible.nextFrame();
+    expect(await visible.answer()).toBe("still waiting");
+    visible.nextFrame();
+    expect(await visible.answer()).toBe(true);
+    expect(getEventListeners(visible.document, "visibilitychange")).toEqual([]);
+
+    expect(await open(true).answer()).toBe(true);
+  });
+
+  test("an x11 take reports the frames dropped while the grab was stalled", async () => {
+    const { recording } = await startX11Take(30, { stallMs: 400 });
+    await new Promise((r) => setTimeout(r, 800));
+    const result = await recording.stop();
+    expect(result.droppedFrames).toBe(12);
+    expect(result.capturedFrames).toBe(result.frames! - 12);
+  });
 
   test("only webm/mp4 outputs are accepted", () => {
     expect(encoderArgs("x.webm", 10)).toContain("libvpx-vp9");

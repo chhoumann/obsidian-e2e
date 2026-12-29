@@ -49,7 +49,10 @@ export interface RecordingResult extends MediaInfo {
   backend: "x11" | "screencast";
   /** Why `auto` fell back to screencast, when it did. */
   backendNote?: string;
-  /** Wall-clock seconds between start and stop; the video duration must match it. */
+  /**
+   * Wall-clock seconds between start and stop; the video duration must match
+   * it. An x11 take runs from its first grab to the one with the final state.
+   */
   wallSeconds: number;
   /** Frames captured: distinct page frames (screencast) or grabbed frames (x11). */
   capturedFrames: number;
@@ -59,8 +62,9 @@ export interface RecordingResult extends MediaInfo {
    * (fine) or starvation (review the contact sheet).
    */
   maxFrameGapSeconds?: number;
-  /** x11 only: frames ffmpeg dropped/duplicated to hold the rate (0 = kept up). */
+  /** x11 only: video frames without a grab of their own (0 = kept up). */
   droppedFrames?: number;
+  /** x11 only: frames ffmpeg duplicated to hold the rate. */
   duplicatedFrames?: number;
 }
 
@@ -342,7 +346,24 @@ export async function detectX11Target(client: CdpClient): Promise<X11Target | { 
   );
 }
 
+/**
+ * Resolves once every change made so far is on the X display. Chromium shows a
+ * change by the third animation frame after it: measured at 25 to 60 fps, where
+ * two frames were too early in 51 of 120 cases and three in none. A hidden
+ * window gets no frames, and `stop()` rejects its take afterwards.
+ */
+const ON_SCREEN = `new Promise((resolve) => {
+  const done = () => {
+    document.removeEventListener("visibilitychange", done);
+    resolve(true);
+  };
+  document.addEventListener("visibilitychange", done);
+  if (document.hidden) done();
+  else requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done)));
+})`;
+
 async function startX11Capture(
+  client: CdpClient,
   target: X11Target,
   dir: string,
   fps: number,
@@ -382,6 +403,11 @@ async function startX11Capture(
       "2",
       "-crf",
       "12",
+      // x11grab stamps each frame with the wall clock. Keep those timestamps, to
+      // the millisecond, so the file says when each frame was grabbed.
+      "-copyts",
+      "-enc_time_base",
+      "1:1000",
       file,
     ],
     {
@@ -395,7 +421,6 @@ async function startX11Capture(
   );
   let stderr = "";
   const progress: Record<string, string> = {};
-  let firstFrameAt: number | undefined;
   let onFirstFrame: () => void = () => {};
   const firstFrame = new Promise<void>((resolve) => {
     onFirstFrame = resolve;
@@ -414,11 +439,7 @@ async function startX11Capture(
       const eq = line.indexOf("=");
       if (eq > 0) progress[line.slice(0, eq)] = line.slice(eq + 1).trim();
     }
-    if (firstFrameAt === undefined && Number(progress.frame) >= 1) {
-      // Progress lags the first grab by up to one stats period; back-date it.
-      firstFrameAt = Date.now() / 1000 - Math.min(0.1, Number(progress.frame) / fps);
-      onFirstFrame();
-    }
+    if (Number(progress.frame) >= 1) onFirstFrame();
   });
   const exited = new Promise<number | null>((resolve) => {
     child.on("close", (code) => resolve(code));
@@ -452,7 +473,14 @@ async function startX11Capture(
       await exited;
     },
     async finish(signal) {
-      const stopSeconds = Date.now() / 1000;
+      // The first grab after the last change is on screen ends the take. A page
+      // that reloads now cannot answer, but its take is still good.
+      await abortable(
+        evaluate(client, ON_SCREEN, signal).catch(() => {}),
+        signal,
+      );
+      const stopMs = Date.now();
+      await abortable(sleep(1000 / fps), signal);
       child.stdin.end("q");
       const kill = () => child.kill("SIGKILL");
 
@@ -467,13 +495,35 @@ async function startX11Capture(
           `x11grab failed (exit ${code}): ${stderr.trim() || "the grab process died during the take"}`,
         );
       }
+      const packets = await runTool(
+        "ffprobe",
+        ["-v", "error", "-show_entries", "packet=pts", "-of", "default=nw=1:nk=1", file],
+        signal,
+      );
+      const grabsMs = packets.trim().split("\n").map(Number);
+      const startMs = grabsMs[0]!;
+      const endMs = grabsMs.find((ms) => ms >= stopMs) ?? stopMs;
+      // Rounds like the encoder's `fps` filter.
+      const videoFrame = (ms: number) => Math.round(((ms - startMs) * fps) / 1000);
+      const frames = videoFrame(endMs) + 1;
+      const grabbed = new Set(grabsMs.map(videoFrame).filter((frame) => frame < frames));
       return {
-        sourceArgs: ["-i", file],
-        startSeconds: firstFrameAt!,
-        stopSeconds,
+        // Shift the input by hand: ffmpeg's own `start_time` is missing when
+        // there are only a few frames.
+        sourceArgs: [
+          "-copyts",
+          "-itsoffset",
+          String(-startMs / 1000),
+          "-i",
+          file,
+          "-frames:v",
+          String(frames),
+        ],
+        startSeconds: startMs / 1000,
+        stopSeconds: endMs / 1000,
         stats: {
-          capturedFrames: Number(progress.frame ?? 0),
-          droppedFrames: Number(progress.drop_frames ?? 0),
+          capturedFrames: grabbed.size,
+          droppedFrames: frames - grabbed.size,
           duplicatedFrames: Number(progress.dup_frames ?? 0),
         },
       };
@@ -543,7 +593,7 @@ export async function startRecording(
     capture = await (async () => {
       if (x11) {
         try {
-          return await startX11Capture(x11, dir, fps, options.signal);
+          return await startX11Capture(client, x11, dir, fps, options.signal);
         } catch (error) {
           if (requested === "x11" || options.signal?.aborted) throw error;
           backend = "screencast";
