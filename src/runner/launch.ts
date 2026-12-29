@@ -9,7 +9,7 @@ import {
   runRecoverableArgv,
   type DispatchState,
 } from "../core/dispatch";
-import { WaitForTimeoutError, commandErrorMessage } from "../core/errors";
+import { InstanceLostError, WaitForTimeoutError, commandErrorMessage } from "../core/errors";
 import {
   assertGuiLaunchAllowed,
   type GuiLaunchOptions,
@@ -19,7 +19,7 @@ import {
 import { executeCommand } from "../core/transport";
 import type { CommandTransport } from "../core/types";
 import { waitForValue } from "../core/wait";
-import { startXvfb } from "../core/xvfb";
+import { describeExit, startXvfb } from "../core/xvfb";
 import { privateHomeEnv } from "../env/resolve-env";
 import { withLinkHandler, writeLinkHandler } from "./link-handler";
 import { ENFORCED_APP_CONFIG } from "./provision";
@@ -63,7 +63,11 @@ export type ExecFileFn = (
 export type SpawnDetachedFn = (
   file: string,
   args: readonly string[],
-  options: { env: NodeJS.ProcessEnv; logPath: string },
+  options: {
+    env: NodeJS.ProcessEnv;
+    logPath: string;
+    onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
+  },
 ) => Promise<void>;
 
 export interface ObsidianExecDependencies {
@@ -123,7 +127,7 @@ const defaultExecFile: ExecFileFn = async (file, args, options = {}) => {
   return { stdout: result.stdout, stderr: result.stderr };
 };
 
-const defaultSpawnDetached: SpawnDetachedFn = async (file, args, { env, logPath }) => {
+const defaultSpawnDetached: SpawnDetachedFn = async (file, args, { env, logPath, onExit }) => {
   const log = await fs.open(logPath, "a", 0o600);
   try {
     const child = spawn(file, [...args], {
@@ -131,6 +135,7 @@ const defaultSpawnDetached: SpawnDetachedFn = async (file, args, { env, logPath 
       env,
       stdio: ["ignore", log.fd, log.fd],
     });
+    if (onExit) child.once("exit", onExit);
     await new Promise<void>((resolve, reject) => {
       child.once("spawn", resolve);
       child.once("error", reject);
@@ -288,7 +293,8 @@ export async function cliSocketExists(
  * Launch a fresh detached, backgrounded Obsidian bound to the isolated HOME.
  * Re-validates the profile tree first (parent-first) so any future relaunch path
  * that skips the normal preflight still cannot bypass the temp-squat guard.
- * If it started a private display, the returned signal aborts when that ends.
+ * On Linux the returned signal aborts with an {@link InstanceLostError} when the
+ * private display ends, or without one, when Obsidian fails.
  */
 export async function launchObsidianInstance(
   target: LaunchTarget,
@@ -338,8 +344,27 @@ export async function launchObsidianInstance(
     const spawnDetached = deps?.spawnDetached ?? defaultSpawnDetached;
     const logPath = path.join(target.instancePath, "obsidian.log");
     if (!command.xvfb) {
-      await spawnDetached(command.file, command.args, { env: command.env, logPath });
-      return undefined;
+      const lost = new AbortController();
+      await spawnDetached(command.file, command.args, {
+        env: command.env,
+        logPath,
+        onExit: (code, killedBy) => {
+          // An Obsidian that finds another one on its profile hands over to it and exits with 0.
+          if (code === 0) return;
+          // It exits by itself when it cannot use the display. A signal has another cause.
+          const hint = killedBy
+            ? ""
+            : "Check that DISPLAY names a running X server that accepts this user, " +
+              "or unset it to use a private Xvfb display. ";
+          lost.abort(
+            new InstanceLostError(
+              `Obsidian ${describeExit(code, killedBy)} while starting on the display ` +
+                `${command.env.DISPLAY}. ${hint}Logs: ${target.instancePath}`,
+            ),
+          );
+        },
+      });
+      return lost.signal;
     }
     const display = await startXvfb(command.xvfb, command.env, deps?.signal);
     try {

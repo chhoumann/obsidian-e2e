@@ -203,6 +203,29 @@ describe("launchObsidianInstance", () => {
     expect(logPaths).toEqual([path.join(target.instancePath, "obsidian.log")]);
   });
 
+  test.each([
+    [0, null, undefined],
+    [1, null, /^Obsidian exited with code 1 .+ :7\. Check that DISPLAY .+ Logs: /],
+    [null, "SIGSEGV", /^Obsidian was killed by SIGSEGV while starting on the display :7\. Logs: /],
+  ] as const)(
+    "on an existing display, Obsidian ending with code %s and signal %s aborts the start with %s",
+    async (code, killedBy, message) => {
+      const app = path.join(await createTempDir(tempDirectories, "obsidian-install-"), "obsidian");
+      await fs.writeFile(app, "", { mode: 0o755 });
+      const spawnDetached: SpawnDetachedFn = async (_file, _args, { onExit }) =>
+        onExit?.(code, killedBy);
+
+      const lost = await launchObsidianInstance(await makeLaunchTarget(app), {
+        env: { DISPLAY: ":7" },
+        platform: "linux",
+        spawnDetached,
+      });
+
+      expect(lost?.aborted).toBe(message !== undefined);
+      if (message) expect(lost?.reason).toHaveProperty("message", expect.stringMatching(message));
+    },
+  );
+
   test("on Linux an appName that is not an executable file fails before spawning", async () => {
     const dir = await createTempDir(tempDirectories, "obsidian-install-");
     const plainFile = path.join(dir, "obsidian");

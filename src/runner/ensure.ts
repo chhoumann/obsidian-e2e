@@ -1,7 +1,6 @@
 import { deadlineSignal } from "../core/deadline";
 import { createDispatchState } from "../core/dispatch";
-import { ObsidianCommandTimeoutError } from "../core/errors";
-import { DisplayLostError } from "../core/xvfb";
+import { InstanceLostError, ObsidianCommandTimeoutError } from "../core/errors";
 import type { ObsidianExecDependencies } from "./launch";
 import {
   applyRunnerAppConfig as realApplyRunnerAppConfig,
@@ -85,7 +84,8 @@ export interface EnsureResult {
  * guard can compare the running instance's launch-time app version against the
  * version we just resolved.
  * An `exec.timeoutMs` that runs out rejects with {@link InstanceTimeoutError}, and
- * a private display that ends during the bring-up with {@link DisplayLostError}.
+ * a launched Obsidian or private display that ends during the bring-up with
+ * {@link InstanceLostError}.
  */
 export async function ensureObsidianInstance(
   options: InstanceOptions,
@@ -122,7 +122,7 @@ export async function ensureObsidianInstance(
       lastResult = "";
     });
   } catch (error) {
-    if (exec.signal?.reason instanceof DisplayLostError) throw exec.signal.reason;
+    if (exec.signal?.reason instanceof InstanceLostError) throw exec.signal.reason;
     // Timers can fire a moment before the clock reaches the deadline, so the
     // clock alone does not tell whether the limit ended a step.
     const expired =
@@ -248,10 +248,8 @@ async function bringUp(
     waitFor(`Obsidian to open ${vaultName}`);
     exec.signal?.throwIfAborted();
     if (exec.timeoutMs === 0) throw new Error("Instance deadline expired before launch");
-    const displayLost = await launchObsidianInstance(launchTarget, exec);
-    if (displayLost) {
-      exec.signal = exec.signal ? AbortSignal.any([exec.signal, displayLost]) : displayLost;
-    }
+    const lost = await launchObsidianInstance(launchTarget, exec);
+    if (lost) exec.signal = exec.signal ? AbortSignal.any([exec.signal, lost]) : lost;
     await waitForInstanceReady(readyTarget, exec);
     await stampInstanceMarkerAppVersion(options.instancePath, resolvedAppVersion);
   }

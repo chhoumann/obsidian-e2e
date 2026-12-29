@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 
-import { DevEvalAsyncError, DevEvalError, type DevEvalAsyncFailureReason } from "../core/errors";
+import {
+  DevEvalAsyncError,
+  DevEvalError,
+  isUnreachableAppError,
+  type DevEvalAsyncFailureReason,
+} from "../core/errors";
 import type { DevEvalErrorPayload, ExecOptions, ObsidianDevHandle } from "../core/types";
 import { sleep } from "../core/wait";
 
@@ -236,6 +241,13 @@ export async function runEvalJsonAsync<T>(
     } catch (error) {
       // The read ran in-app and threw, so repeating it cannot succeed.
       if (error instanceof DevEvalError) throw error;
+      if (isUnreachableAppError(error)) {
+        throw fail(
+          "app-exited",
+          "Obsidian exited or lost its display before the evalJsonAsync operation returned a result; it may or may not have finished",
+          error,
+        );
+      }
       lastError = error;
       await pause();
       continue;
