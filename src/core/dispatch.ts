@@ -7,7 +7,10 @@ import {
   ObsidianCommandDispatchError,
   ObsidianCommandError,
   ObsidianCommandTimeoutError,
+  commandErrorMessage,
   isRecord,
+  isUnreachableAppError,
+  type ObsidianCommandDispatchFailureReason,
 } from "./errors";
 import { excerpt, runEvalJson } from "../dev/eval-json";
 import type { CommandTransport, ExecOptions, ExecResult, ObsidianArg } from "./types";
@@ -38,7 +41,8 @@ import type { CommandTransport, ExecOptions, ExecResult, ObsidianArg } from "./t
  *   another generation are refused (`state:'stale'`) without dispatching.
  * - The client sends one dispatch attempt, whose reply arrives when the command
  *   settles. While it waits, it polls the registry with idempotent reads, so a
- *   lost reply is noticed. It resends the same nonce only when the registry
+ *   lost reply is noticed. A read that cannot reach Obsidian means that it is
+ *   gone, which ends the wait. It resends the same nonce only when the registry
  *   proves the command never dispatched in the pinned generation.
  *
  * Together nonce dedup + generation pinning give at-most-once execution
@@ -386,13 +390,15 @@ export async function runRecoverableArgv(
 
   const nonce = randomUUID();
   const fail = (
-    reason: "ambiguous-delivery" | "context-reset" | "still-pending" | "undelivered",
+    reason: ObsidianCommandDispatchFailureReason,
     message: string,
     causeError?: unknown,
   ) =>
     new ObsidianCommandDispatchError(
       `${message} (command "${command}", nonce ${nonce})${
-        causeError instanceof Error ? `. Last error: ${excerpt(causeError.message)}` : ""
+        causeError instanceof Error
+          ? `. Last error: ${excerpt(commandErrorMessage(causeError))}`
+          : ""
       }`,
       reason,
       nonce,
@@ -402,12 +408,24 @@ export async function runRecoverableArgv(
 
   /** Pure read; safe to repeat after any lost or failed reply. */
   const poll = async (options: ExecOptions): Promise<DispatchPollResult | null> => {
-    const result = await ctx.transport({
-      ...options,
-      argv: [`vault=${ctx.vault}`, POLL_COMMAND, `${NONCE_PREFIX}${nonce}`],
-      bin: ctx.bin,
-    });
-    return parseDispatchPoll(result.stdout);
+    try {
+      const result = await ctx.transport({
+        ...options,
+        argv: [`vault=${ctx.vault}`, POLL_COMMAND, `${NONCE_PREFIX}${nonce}`],
+        bin: ctx.bin,
+      });
+      return parseDispatchPoll(result.stdout);
+    } catch (error) {
+      // Obsidian took the dispatch, so it was running until now.
+      if (isUnreachableAppError(error)) {
+        throw fail(
+          "app-exited",
+          "Obsidian exited or lost its display while the command was in flight; the command may or may not have finished",
+          error,
+        );
+      }
+      throw error;
+    }
   };
 
   let lastError: unknown;
@@ -545,7 +563,7 @@ export async function runRecoverableArgv(
           }
           confirmedRunning = true;
         } catch (error) {
-          if (scope.aborted) throw error;
+          if (scope.aborted || error instanceof ObsidianCommandDispatchError) throw error;
           lastError = error;
         }
       }

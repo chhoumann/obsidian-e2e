@@ -55,10 +55,12 @@ const evalAfter = (ms: number, value: string) =>
   `new Promise((resolve) => setTimeout(() => resolve(${value}), ${ms}))`;
 
 type RequestBehavior =
+  | "cut-off"
   | "delay-request"
   | "silent-reply"
   | "drop-reply"
   | "fail-exit"
+  | "killed"
   | "frame-disposed"
   | "hang"
   | "timeout"
@@ -76,7 +78,8 @@ type CommandHandler = (flags: Record<string, string>) => unknown;
  * model the observed transport failures: `drop-reply` executes the command and
  * then throws (delivered, reply lost); `delay-request` queues the execution
  * for a later `flushDelayed()` and throws (request stuck in the bridge);
- * `timeout`/`fail-exit` fail without executing.
+ * `timeout`/`fail-exit`/`killed` fail without executing; `cut-off` is the CLI's exit with
+ * 0 and no output when the app ends before it replies.
  */
 function createDispatchHarness(handlers: Record<string, CommandHandler>) {
   const globals = globalThis as MutableGlobal;
@@ -138,11 +141,16 @@ function createDispatchHarness(handlers: Record<string, CommandHandler>) {
       return new Promise(() => {});
     }
 
-    if (behavior === "fail-exit") {
-      throw new ObsidianCommandError(`Obsidian command failed with exit code 1: ${request.bin}`, {
-        ...createExecResult(request.bin, request.argv, ""),
-        exitCode: 1,
-      });
+    if (behavior === "cut-off") {
+      return createExecResult(request.bin, request.argv, "");
+    }
+
+    if (behavior === "fail-exit" || behavior === "killed") {
+      const exitCode = behavior === "killed" ? 137 : 1;
+      throw new ObsidianCommandError(
+        `Obsidian command failed with exit code ${exitCode}: ${request.bin}`,
+        { ...createExecResult(request.bin, request.argv, ""), exitCode },
+      );
     }
 
     if (command === "eval") {
@@ -714,6 +722,50 @@ describe("runRecoverableExec via client.exec", () => {
     expect((error as ObsidianCommandDispatchError).causeError).toBeInstanceOf(
       ObsidianCommandTimeoutError,
     );
+  });
+
+  it.each([
+    ["ends the command's connection", "cut-off"],
+    ["leaves the command's connection open", "silent-reply"],
+  ] as const)(
+    "rejects a command in flight as soon as Obsidian is gone when that %s",
+    async (_name, dispatched) => {
+      const harness = createDispatchHarness({ forever: () => new Promise(() => {}) });
+      harness.setBehavior(({ argv }) => {
+        if (argv[1] === DISPATCH_COMMAND) return dispatched;
+        return pollRequests([argv]).length ? "fail-exit" : undefined;
+      });
+
+      const error = await harness
+        .createClient()
+        .exec("forever", {}, { allowNonZeroExit: true, timeoutMs: 1_000 })
+        .catch((e: unknown) => e);
+
+      expect(error).toBeInstanceOf(ObsidianCommandDispatchError);
+      expect((error as ObsidianCommandDispatchError).reason).toBe("app-exited");
+      expect(pollRequests(harness.requests)).toHaveLength(1);
+      expect(dispatchRequests(harness.requests)).toHaveLength(1);
+    },
+  );
+
+  it("keeps waiting for a command when a status poll's CLI process is killed", async () => {
+    const harness = createDispatchHarness({
+      slow: async () => {
+        await sleep(250);
+        return "ran";
+      },
+    });
+    harness.setBehavior(({ argv }) =>
+      pollRequests([argv]).length && pollRequests(harness.requests).length === 1
+        ? "killed"
+        : undefined,
+    );
+
+    const result = await harness.createClient().exec("slow", {}, { timeoutMs: 2_000 });
+
+    expect(result.stdout).toBe("ran\n");
+    expect(pollRequests(harness.requests).length).toBeGreaterThan(0);
+    expect(dispatchRequests(harness.requests)).toHaveLength(1);
   });
 
   it("returns the socket failure result when the caller allows nonzero exits", async () => {
