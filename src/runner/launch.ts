@@ -351,11 +351,15 @@ export async function launchObsidianInstance(
         onExit: (code, killedBy) => {
           // An Obsidian that finds another one on its profile hands over to it and exits with 0.
           if (code === 0) return;
+          // It exits by itself when it cannot use the display. A signal has another cause.
+          const hint = killedBy
+            ? ""
+            : "Check that DISPLAY names a running X server that accepts this user, " +
+              "or unset it to use a private Xvfb display. ";
           lost.abort(
             new InstanceLostError(
               `Obsidian ${describeExit(code, killedBy)} while starting on the display ` +
-                `${command.env.DISPLAY}. Check that DISPLAY names a running X server that accepts ` +
-                `this user, or unset it to use a private Xvfb display. Logs: ${target.instancePath}`,
+                `${command.env.DISPLAY}. ${hint}Logs: ${target.instancePath}`,
             ),
           );
         },

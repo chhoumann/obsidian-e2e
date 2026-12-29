@@ -31,7 +31,7 @@ function registryEntries(): Record<string, { state: string }> {
   >;
 }
 
-type CommandBehavior = "drop-reply" | "fail-connect" | "lose-request" | undefined;
+type CommandBehavior = "drop-reply" | "fail-connect" | "killed" | "lose-request" | undefined;
 
 interface EmulatedCommand {
   behavior: CommandBehavior;
@@ -45,7 +45,8 @@ interface EmulatedCommand {
  * eval code in this process, so kickoff/poll/cleanup operate on a real
  * `globalThis` registry. `drop-reply` executes the command and then throws
  * (delivered, reply lost); `lose-request` throws the same without executing;
- * `fail-connect` throws the CLI's failure to connect to the app.
+ * `fail-connect` throws the CLI's failure to connect to the app; `killed` throws
+ * the exit of a CLI process that got SIGKILL.
  */
 function createInAppEmulator(
   onCommand: (command: Omit<EmulatedCommand, "behavior">) => CommandBehavior = () => undefined,
@@ -59,6 +60,13 @@ function createInAppEmulator(
 
       if (behavior === "lose-request") {
         throw new ObsidianCommandTimeoutError("obsidian", ["eval"], 10);
+      }
+
+      if (behavior === "killed") {
+        throw new ObsidianCommandError("Obsidian command failed with exit code 137: obsidian", {
+          ...createExecResult("obsidian", ["eval"], ""),
+          exitCode: 137,
+        });
       }
 
       if (behavior === "fail-connect") {
@@ -161,8 +169,11 @@ describe("runEvalJsonAsync", () => {
     delete (globalThis as Record<string, unknown>).__runs;
   });
 
-  it("recovers when a poll reply is lost", async () => {
-    const { dev } = createInAppEmulator(({ index }) => (index === 1 ? "drop-reply" : undefined));
+  it.each([
+    ["reply is lost", "drop-reply"],
+    ["CLI process is killed", "killed"],
+  ] as const)("recovers when a poll's %s", async (_name, behavior) => {
+    const { dev } = createInAppEmulator(({ index }) => (index === 1 ? behavior : undefined));
 
     await expect(runEvalJsonAsync(dev, "await Promise.resolve('polled')")).resolves.toBe("polled");
   });

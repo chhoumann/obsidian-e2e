@@ -41,6 +41,16 @@ export class ObsidianCommandError extends Error {
   }
 }
 
+/**
+ * Whether the CLI could not hand its request to Obsidian. It exits with 1
+ * when it cannot connect or cannot write the request, and with 0 when a
+ * connection ends without a reply. Any other code is about the CLI process
+ * itself, such as 137 when it was killed.
+ */
+export function isUnreachableAppError(error: unknown): error is ObsidianCommandError {
+  return error instanceof ObsidianCommandError && error.result.exitCode === 1;
+}
+
 /** Obsidian, or the private display it runs on, ended. */
 export class InstanceLostError extends Error {
   override name = "InstanceLostError";

@@ -9,6 +9,7 @@ import {
   ObsidianCommandTimeoutError,
   commandErrorMessage,
   isRecord,
+  isUnreachableAppError,
   type ObsidianCommandDispatchFailureReason,
 } from "./errors";
 import { excerpt, runEvalJson } from "../dev/eval-json";
@@ -40,7 +41,7 @@ import type { CommandTransport, ExecOptions, ExecResult, ObsidianArg } from "./t
  *   another generation are refused (`state:'stale'`) without dispatching.
  * - The client sends one dispatch attempt, whose reply arrives when the command
  *   settles. While it waits, it polls the registry with idempotent reads, so a
- *   lost reply is noticed. A read that cannot connect means that Obsidian is
+ *   lost reply is noticed. A read that cannot reach Obsidian means that it is
  *   gone, which ends the wait. It resends the same nonce only when the registry
  *   proves the command never dispatched in the pinned generation.
  *
@@ -415,9 +416,8 @@ export async function runRecoverableArgv(
       });
       return parseDispatchPoll(result.stdout);
     } catch (error) {
-      // The CLI exits with 0 even when a connection ends without a reply. It
-      // only fails when nothing accepts one, and Obsidian accepted the dispatch.
-      if (error instanceof ObsidianCommandError) {
+      // Obsidian took the dispatch, so it was running until now.
+      if (isUnreachableAppError(error)) {
         throw fail(
           "app-exited",
           "Obsidian exited or lost its display while the command was in flight; the command may or may not have finished",
