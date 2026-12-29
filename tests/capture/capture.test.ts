@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { getEventListeners } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -699,18 +700,25 @@ describe("capture record", () => {
   }, 20_000);
 
   /** Start an x11 take of a made-up display that turns white with the next animation frame. */
-  async function startX11Take(fps: number, grab?: Parameters<typeof installX11GrabStandIn>[0]) {
+  async function startX11Take(
+    fps: number,
+    grab?: Parameters<typeof installX11GrabStandIn>[0],
+    animationFrames: Record<string, unknown> = value(true),
+  ) {
     const display = await installX11GrabStandIn(grab);
     vi.stubEnv("PATH", display.path);
     onTestFinished(() => void vi.unstubAllEnvs());
     const region = { x: 0, y: 0, width: 64, height: 64 };
     const fake = await fakeClient((_, params) => {
-      if (expr(params).includes("requestAnimationFrame")) display.turnWhite();
+      if (expr(params).includes("requestAnimationFrame")) {
+        display.turnWhite();
+        return animationFrames;
+      }
       return value({ display: ":0", dedicated: true, region });
     });
     const output = path.join(await createTempDir(tempDirectories, "capture-rec-"), "take.webm");
     const recording = await startRecording(fake.client, output, { backend: "x11", fps });
-    return { output, recording };
+    return { output, recording, sent: fake.sent };
   }
 
   test.each([
@@ -747,6 +755,45 @@ describe("capture record", () => {
       "-",
     ]);
     expect([luma.at(0)! > 127, luma.at(-1)! > 127]).toEqual([false, true]);
+  });
+
+  test("an x11 take survives a page reload during stop", async () => {
+    const reloaded = { error: { message: "Inspected target navigated or closed" } };
+    const { recording } = await startX11Take(30, {}, reloaded);
+    await expect(recording.stop()).resolves.toMatchObject({ backend: "x11" });
+  });
+
+  test("an x11 stop waits for animation frames only while the window is visible", async () => {
+    const { recording, sent } = await startX11Take(30);
+    await recording.stop();
+    const wait = sent.map(({ params }) => expr(params)).find((e) => e.includes("AnimationFrame"))!;
+    const open = (hidden: boolean) => {
+      const document = Object.assign(new EventTarget(), { hidden });
+      const frames: Array<() => void> = [];
+      const requestAnimationFrame = (callback: () => void) => frames.push(callback);
+      const answer = runInNewContext(wait, { document, requestAnimationFrame }) as unknown;
+      return {
+        document,
+        nextFrame: () => frames.shift()!(),
+        answer: () =>
+          Promise.race([answer, new Promise((r) => setImmediate(() => r("still waiting")))]),
+      };
+    };
+
+    const hiddenMeanwhile = open(false);
+    hiddenMeanwhile.nextFrame();
+    hiddenMeanwhile.document.dispatchEvent(new Event("visibilitychange"));
+    expect(await hiddenMeanwhile.answer()).toBe(true);
+
+    const visible = open(false);
+    visible.nextFrame();
+    visible.nextFrame();
+    expect(await visible.answer()).toBe("still waiting");
+    visible.nextFrame();
+    expect(await visible.answer()).toBe(true);
+    expect(getEventListeners(visible.document, "visibilitychange")).toEqual([]);
+
+    expect(await open(true).answer()).toBe(true);
   });
 
   test("an x11 take reports the frames dropped while the grab was stalled", async () => {

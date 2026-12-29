@@ -352,8 +352,15 @@ export async function detectX11Target(client: CdpClient): Promise<X11Target | { 
  * two frames were too early in 51 of 120 cases and three in none. A hidden
  * window gets no frames, and `stop()` rejects its take afterwards.
  */
-const ON_SCREEN =
-  "document.hidden || new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done))))";
+const ON_SCREEN = `new Promise((resolve) => {
+  const done = () => {
+    document.removeEventListener("visibilitychange", done);
+    resolve(true);
+  };
+  document.addEventListener("visibilitychange", done);
+  if (document.hidden) done();
+  else requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(done)));
+})`;
 
 async function startX11Capture(
   client: CdpClient,
@@ -466,8 +473,12 @@ async function startX11Capture(
       await exited;
     },
     async finish(signal) {
-      // The first grab after the last change is on screen ends the take.
-      await abortable(evaluate(client, ON_SCREEN, signal), signal);
+      // The first grab after the last change is on screen ends the take. A page
+      // that reloads now cannot answer, but its take is still good.
+      await abortable(
+        evaluate(client, ON_SCREEN, signal).catch(() => {}),
+        signal,
+      );
       const stopMs = Date.now();
       await abortable(sleep(1000 / fps), signal);
       child.stdin.end("q");
