@@ -67,9 +67,12 @@ export async function startXvfb(
     child.once("exit", (code, killedBy) => {
       const how = describeExit(code, killedBy);
       if (display) {
-        lost.abort(
-          new InstanceLostError(`Lost the private display ${display}: Xvfb ${how}. Logs: ${dir}`),
-        );
+        // Xvfb only exits with 0 when it is told to stop, which happens when Obsidian exits.
+        const what =
+          code === 0
+            ? `Obsidian exited, or its private display ${display} was stopped`
+            : `Lost the private display ${display}: Xvfb ${how}`;
+        lost.abort(new InstanceLostError(`${what}. Logs: ${dir}`));
       } else {
         reject(new Error(`Xvfb ${how} before it opened a display. Logs: ${dir}`));
       }

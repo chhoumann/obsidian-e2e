@@ -21,6 +21,7 @@ import type { CommandTransport } from "../core/types";
 import { waitForValue } from "../core/wait";
 import { describeExit, startXvfb } from "../core/xvfb";
 import { privateHomeEnv } from "../env/resolve-env";
+import { shellQuote } from "./fs-utils";
 import { withLinkHandler, writeLinkHandler } from "./link-handler";
 import { ENFORCED_APP_CONFIG } from "./provision";
 import { ensureSecureDir } from "./security";
@@ -408,7 +409,35 @@ export async function isInstanceReady(
   target: InstanceReadyTarget,
   deps?: ObsidianExecDependencies,
 ): Promise<boolean> {
-  if (!(await cliSocketExists(target, deps))) return false;
+  return (await servedVaultPath(target, deps)) === path.resolve(target.vaultPath);
+}
+
+/**
+ * {@link isInstanceReady} for the bring-up, which must not go on when it throws.
+ * The vault root is not part of the instance's identity, so the running instance
+ * can serve the same vault name under another root. A second Obsidian on its
+ * profile would only hand over to it and exit.
+ */
+export async function isInstanceWarm(
+  target: InstanceReadyTarget,
+  deps?: ObsidianExecDependencies,
+): Promise<boolean> {
+  const served = await servedVaultPath(target, deps);
+  if (served === undefined) return false;
+  if (served === path.resolve(target.vaultPath)) return true;
+  throw new Error(
+    `The running Obsidian instance for ${target.vaultName} serves ${served}, not ` +
+      `${target.vaultPath}. To use it, pass --root ${shellQuote(path.dirname(served))}. ` +
+      `To replace it, run \`obsidian-e2e stop\` first.`,
+  );
+}
+
+/** Where the running instance has the vault, if one runs and has it open. */
+async function servedVaultPath(
+  target: VaultExecTarget,
+  deps?: ObsidianExecDependencies,
+): Promise<string | undefined> {
+  if (!(await cliSocketExists(target, deps))) return undefined;
   try {
     const { stdout } = await execObsidian(
       target,
@@ -416,10 +445,12 @@ export async function isInstanceReady(
       deps,
       { recoverable: false, timeout: deps?.timeoutMs },
     );
-    return path.resolve(stdout.trim()) === path.resolve(target.vaultPath);
+    // Until the vault is open, the answer is a message such as "Vault not found."
+    const answer = stdout.trim();
+    return path.isAbsolute(answer) ? path.resolve(answer) : undefined;
   } catch {
     deps?.signal?.throwIfAborted();
-    return false;
+    return undefined;
   }
 }
 

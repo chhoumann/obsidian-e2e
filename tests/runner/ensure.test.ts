@@ -227,11 +227,11 @@ describe("ensureObsidianInstance", () => {
     const result = await ensureObsidianInstance(options, CONFIG, deps);
 
     expect(rec.calls).toEqual([
+      "isInstanceReady",
       "readInstanceMarker",
       "provisionVault",
       "prepareObsidianProfile",
       "assertObsidianMeetsMinAppVersion",
-      "isInstanceReady",
       "launchObsidianInstance",
       "waitForInstanceReady",
       "stampInstanceMarkerAppVersion",
@@ -261,11 +261,11 @@ describe("ensureObsidianInstance", () => {
     const result = await ensureObsidianInstance(options, CONFIG, deps);
 
     expect(rec.calls).toEqual([
+      "isInstanceReady",
       "readInstanceMarker",
       "provisionVault",
       "prepareObsidianProfile",
       "assertObsidianMeetsMinAppVersion",
-      "isInstanceReady",
       "reloadPlugin",
       "trustVaultAndVerifyPlugin",
       "applyRunnerAppConfig",
@@ -352,13 +352,18 @@ describe("ensureObsidianInstance", () => {
     expect(rec.stampArgs[0]).toEqual([options.instancePath, "1.13.0"]);
   });
 
-  test("--no-launch prepares only: no guard, no ready check, no launch", async () => {
+  test("--no-launch prepares only: no guard, no launch", async () => {
     const options = makeOptions({ launch: false });
     const { deps, rec } = makeDeps({ marker: null, ready: false, prepareVersion: "1.12.7" });
 
     const result = await ensureObsidianInstance(options, CONFIG, deps);
 
-    expect(rec.calls).toEqual(["readInstanceMarker", "provisionVault", "prepareObsidianProfile"]);
+    expect(rec.calls).toEqual([
+      "isInstanceReady",
+      "readInstanceMarker",
+      "provisionVault",
+      "prepareObsidianProfile",
+    ]);
     expect(result.launched).toBe(false);
     expect(result.appVersion).toBe("1.12.7");
   });

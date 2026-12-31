@@ -5,7 +5,7 @@ import type { ObsidianExecDependencies } from "./launch";
 import {
   applyRunnerAppConfig as realApplyRunnerAppConfig,
   InstanceTimeoutError,
-  isInstanceReady as realIsInstanceReady,
+  isInstanceWarm as realIsInstanceWarm,
   launchObsidianInstance as realLaunchObsidianInstance,
   reloadPlugin as realReloadPlugin,
   trustVaultAndVerifyPlugin as realTrustVaultAndVerifyPlugin,
@@ -42,7 +42,7 @@ export interface EnsureDependencies {
   prepareObsidianProfile?: typeof realPrepareObsidianProfile;
   readInstanceMarker?: typeof realReadInstanceMarker;
   assertObsidianMeetsMinAppVersion?: typeof realAssertObsidianMeetsMinAppVersion;
-  isInstanceReady?: typeof realIsInstanceReady;
+  isInstanceReady?: typeof realIsInstanceWarm;
   launchObsidianInstance?: typeof realLaunchObsidianInstance;
   waitForInstanceReady?: typeof realWaitForInstanceReady;
   reloadPlugin?: typeof realReloadPlugin;
@@ -151,7 +151,7 @@ async function bringUp(
   const readInstanceMarker = deps.readInstanceMarker ?? realReadInstanceMarker;
   const assertObsidianMeetsMinAppVersion =
     deps.assertObsidianMeetsMinAppVersion ?? realAssertObsidianMeetsMinAppVersion;
-  const isInstanceReady = deps.isInstanceReady ?? realIsInstanceReady;
+  const isInstanceReady = deps.isInstanceReady ?? realIsInstanceWarm;
   const launchObsidianInstance = deps.launchObsidianInstance ?? realLaunchObsidianInstance;
   const waitForInstanceReady = deps.waitForInstanceReady ?? realWaitForInstanceReady;
   const reloadPlugin = deps.reloadPlugin ?? realReloadPlugin;
@@ -161,7 +161,14 @@ async function bringUp(
     deps.stampInstanceMarkerAppVersion ?? realStampInstanceMarkerAppVersion;
   const log = deps.log ?? (() => {});
 
+  const { vaultName } = options;
   exec.signal?.throwIfAborted();
+  // Before anything is written: a running instance uses the profile, and if it
+  // serves another vault this throws.
+  waitFor(`the running Obsidian to answer for ${vaultName}`);
+  const warm = await isInstanceReady(options, exec);
+  waitFor("the vault and profile");
+
   // Read the marker BEFORE prepare rewrites it: prepare preserves the recorded
   // launch-time appVersion, but reading it up front keeps the reuse guard's
   // comparison independent of the prepare step's write.
@@ -217,11 +224,9 @@ async function bringUp(
     vaultPath: options.vaultPath,
   };
 
-  const { vaultName } = options;
   const plugin = `plugin "${config.pluginId}" to load in ${vaultName}`;
   let reused = false;
-  waitFor(`the running Obsidian to answer for ${vaultName}`);
-  if (await isInstanceReady(readyTarget, exec)) {
+  if (warm) {
     if (!options.skipVersionGuard) {
       assertWarmInstanceAppVersion(
         options.vaultName,

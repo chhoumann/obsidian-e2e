@@ -173,6 +173,27 @@ describe("private display", () => {
     expect(await displays()).toEqual([]);
   }, 15_000);
 
+  test("a start whose Obsidian exits does not blame the private display", async () => {
+    const { app, path: PATH } = await installXvfbStandIns({ exitCode: 3 });
+    const profileRoot = await createProfileRoot();
+    const worktree = await createTempDir(tempDirectories, "display-app-exit-");
+
+    const start = startInstance({
+      app,
+      env: { ...process.env, DISPLAY: "", PATH },
+      profileRoot,
+      worktree,
+    });
+
+    await expect(start).rejects.toThrow(
+      /^Obsidian exited, or its private display :0 was stopped\. Logs: /,
+    );
+    const [instance] = await fs.readdir(profileRoot);
+    expect(await fs.readFile(path.join(profileRoot, instance!, "obsidian.log"), "utf8")).toBe(
+      "Obsidian exited with code 3\n",
+    );
+  }, 15_000);
+
   test("without Xvfb the start says what to install", async () => {
     const { app } = await installXvfbStandIns();
     const target = launchTarget(await createProfileRoot(), "a", app);
