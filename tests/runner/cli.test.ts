@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterEach, describe, expect, test } from "vite-plus/test";
 
+import { InstanceLostError } from "../../src/core/errors";
 import { resolveRunnerConfig } from "../../src/runner/config";
 import { ensureObsidianInstance, type EnsureResult } from "../../src/runner/ensure";
 import {
@@ -307,6 +308,73 @@ describe("run against a warm instance", () => {
     expect(result.guarded).toBe(0);
     expect(result.forwarded).toEqual(["eval", "code=1"]);
   });
+});
+
+describe("an instance that runs with another --root", () => {
+  /** Run `argv` without `--root` while the worktree's instance serves a vault under `servedRoot`. */
+  async function runWithoutRoot(argv: string[], servedRoot: string) {
+    const worktree = await createTempDir(tempDirectories, "cli-other-root-");
+    const profileRoot = await createTempDir(tempDirectories, "cli-other-root-profiles-");
+    await fs.writeFile(path.join(worktree, "manifest.json"), "{}");
+    await fs.writeFile(path.join(worktree, "main.js"), "");
+    const vaultName = `quickadd-${slugify(path.basename(worktree))}`;
+    const touched: string[] = [];
+    const result = runObsidianE2ECli([...argv, "--profile-root", profileRoot], {
+      cwd: worktree,
+      stdout: () => {},
+      stderr: () => {},
+      loadRunnerConfig: configLoader({ pluginId: "quickadd" }),
+      ensureObsidianInstance: (options, config, deps) =>
+        ensureObsidianInstance(options, config, {
+          ...deps,
+          assertObsidianMeetsMinAppVersion: async () => ({
+            appVersion: "1.13.0",
+            installerVersion: null,
+            minAppVersion: "1.0.0",
+          }),
+          // The second Obsidian hands over to the running one and exits.
+          launchObsidianInstance: async () => {
+            touched.push("launched");
+            return AbortSignal.abort(new InstanceLostError("Lost the private display"));
+          },
+        }),
+      stopInstance: async (instancePath) => {
+        touched.push("stopped");
+        return { instancePath, pids: [], terminated: [], killed: [], removed: true };
+      },
+      exec: {
+        platform: "linux",
+        socketExists: async () => true,
+        execFile: async () => ({ stdout: `${path.join(servedRoot, vaultName)}\n`, stderr: "" }),
+      },
+      spawn: makeSpawn({ code: 0, signal: null }, () => touched.push("forwarded")),
+    });
+    const error = await result.then(
+      () => undefined,
+      (reason: Error) => reason,
+    );
+    const written = [...(await fs.readdir(profileRoot)), ...(await fs.readdir(worktree))];
+    return { error, touched, vaultName, worktree, written };
+  }
+
+  test.for([["run"], ["run", "--reload"], ["start"], ["start", "--no-launch"]])(
+    "%s names the missing --root and leaves the instance alone",
+    async (argv) => {
+      const { error, touched, vaultName, worktree, written } = await runWithoutRoot(
+        argv,
+        "/tmp/my vaults",
+      );
+
+      expect(error?.message).toBe(
+        `The running Obsidian instance for ${vaultName} serves /tmp/my vaults/${vaultName}, not ` +
+          `${path.join(worktree, ".obsidian-e2e-vaults", vaultName)}. ` +
+          "To use it, pass --root '/tmp/my vaults'. " +
+          "To replace it, run `obsidian-e2e stop` first.",
+      );
+      expect(touched).toEqual([]);
+      expect(written.sort()).toEqual(["main.js", "manifest.json"]);
+    },
+  );
 });
 
 describe("spawnObsidian", () => {

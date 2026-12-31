@@ -26,6 +26,7 @@ import {
   cliSocketPath,
   execObsidian,
   isInstanceReady,
+  isInstanceWarm,
   launchObsidianInstance,
   reloadPlugin,
   trustVaultAndVerifyPlugin,
@@ -318,6 +319,12 @@ describe("isInstanceReady", () => {
     const ready = await isInstanceReady(vaultTarget, { execFile, socketExists: async () => true });
     expect(ready).toBe(false);
   });
+});
+
+test("the bring-up goes on when the running instance does not have the vault open", async () => {
+  const { execFile } = makeExec(() => ok("Vault not found.\n"));
+  const warm = await isInstanceWarm(vaultTarget, { execFile, socketExists: async () => true });
+  expect(warm).toBe(false);
 });
 
 describe("waitForInstanceReady", () => {
