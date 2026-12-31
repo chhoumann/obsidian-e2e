@@ -352,4 +352,4 @@ pnpm run test:packed
 
 Merging the version pull request that Changesets opens stages the release on npm. It goes public when a maintainer approves it with `npm stage approve <stage-id>`. See [CHANGELOG.md](CHANGELOG.md) for past releases.
 
-obsidian-e2e is MIT-licensed. It is an independent project, not affiliated with or endorsed by Obsidian.
+obsidian-e2e is MIT-licensed.
